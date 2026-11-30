@@ -3,7 +3,7 @@
 ; so 1.x update handoffs and the existing user data directory remain valid.
 
 #ifndef AppVersion
-#define AppVersion "2.0.0"
+#define AppVersion "2.2.0"
 #endif
 #ifndef SourceDir
 #define SourceDir "."

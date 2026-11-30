@@ -32,7 +32,8 @@ from ..data import paths as data_paths
 from ..tasks.manager import TaskManager
 from .theme import (PALETTE, apply as apply_theme, detect_system_mode,
                     font_family, normalize_mode, refresh_tree)
-from .widgets import LogView, ScrollableFrame, StatusCard
+from .widgets import (LiquidDock, LogView, ScrollableFrame, SpecularBar,
+                      StatusCard, TrafficLights)
 
 TIME_MODE_TEXTS = ["使用表单返回的开放时间",
                    "手动指定另一个时间",
@@ -84,10 +85,12 @@ class MainWindow(Tk):
         self._manual_update_check = False
 
         self._build_menu()
+        self._build_specular_top()
         self._build_header()
         self._build_taskbar()
         self._build_cards()
         self._build_main()
+        self._build_dock()
         self._build_overlays()
 
         self.mask_var.set(bool(saved.get("mask_logs", False)))
@@ -107,17 +110,79 @@ class MainWindow(Tk):
             self._report_update_result()
 
     # ==================== 通用小组件 ====================
-    def _panel(self, parent, title, tag=""):
-        """复刻原 HTML 的 .panel / .panel-h / .panel-b。"""
+    def _panel(self, parent, title, tag="", fast_scroll=False):
+        """复刻原 HTML 的 .panel / .panel-h / .panel-b，并采用 Liquid Glass 高光边框。
+
+        左栏长滚动区域默认启用轻量绘制（fast_scroll=True），避免滚动时对高卡片
+        逐像素重复平铺 9-slice 图片，从而显著提升滑块拖动与滚轮浏览帧率。
+        """
+        if fast_scroll:
+            outer = tk.Frame(parent, bg=PALETTE["glass"],
+                             highlightbackground=PALETTE["border"],
+                             highlightthickness=1)
+            glint = tk.Frame(outer, height=1, bg=PALETTE["specular"])
+            glint.pack(fill=X, padx=18, pady=(0, 0))
+            head = ttk.Frame(outer, style="CardHead.TFrame", padding=(10, 7))
+            head.pack(fill=X, padx=4, pady=(4, 0))
+            ttk.Label(head, text=title, style="PanelTitle.TLabel").pack(side=LEFT)
+            tag_label = ttk.Label(head, text=tag, style="PanelTag.TLabel")
+            tag_label.pack(side=RIGHT)
+            body = ttk.Frame(outer, style="Card.TFrame", padding=(10, 9))
+            body.pack(fill=X, padx=4, pady=(0, 5))
+            return outer, body, tag_label
         outer = ttk.Frame(parent, style="Glass.TFrame")
-        head = ttk.Frame(outer, style="CardHead.TFrame", padding=(8, 6))
+        head = ttk.Frame(outer, style="CardHead.TFrame", padding=(10, 7))
         head.pack(fill=X, padx=7, pady=(6, 0))
         ttk.Label(head, text=title, style="PanelTitle.TLabel").pack(side=LEFT)
         tag_label = ttk.Label(head, text=tag, style="PanelTag.TLabel")
         tag_label.pack(side=RIGHT)
-        body = ttk.Frame(outer, style="Card.TFrame", padding=(7, 7))
+        body = ttk.Frame(outer, style="Card.TFrame", padding=(9, 8))
         body.pack(fill=X, padx=7, pady=(0, 6))
         return outer, body, tag_label
+
+    @staticmethod
+    def _normalize_choice_value(field, raw):
+        """将单选字段的值规范化为当前表单的精确选项名，绝不静默替换成其它选项。"""
+        if raw is None:
+            return ""
+        text = str(raw).strip()
+        if not text:
+            return ""
+        choices = field.get("choices") or []
+        exact_names = {n: n for _v, n in choices}
+        if text in exact_names:
+            return exact_names[text]
+        stripped_names = {str(n).strip(): n for _v, n in choices}
+        if text in stripped_names:
+            return stripped_names[text]
+        code_to_name = {str(v): n for v, n in choices}
+        if text in code_to_name:
+            return code_to_name[text]
+        return text
+
+    @staticmethod
+    def _clear_combobox_selection(widget):
+        try:
+            widget.selection_clear()
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _toggle_zoom_window(self):
+        try:
+            if sys.platform == "darwin":
+                current = bool(self.attributes("-fullscreen"))
+                self.attributes("-fullscreen", not current)
+            elif sys.platform == "win32":
+                self.state("normal" if self.state() == "zoomed" else "zoomed")
+            else:
+                current = bool(self.attributes("-zoomed"))
+                self.attributes("-zoomed", not current)
+        except tk.TclError:
+            pass
+
+    def _build_specular_top(self):
+        self.specular_bar = SpecularBar(self, height=2, bg_key="bg")
+        self.specular_bar.pack(fill=X, padx=24, pady=(2, 0))
 
     # ==================== 布局 ====================
     def _build_menu(self):
@@ -152,13 +217,18 @@ class MainWindow(Tk):
         self.config(menu=menubar)
 
     def _build_header(self):
-        top = ttk.Frame(self, style="Header.TFrame", padding=(12, 8))
-        top.pack(fill=X, padx=20, pady=(10, 10))
+        top = ttk.Frame(self, style="Header.TFrame", padding=(14, 9))
+        top.pack(fill=X, padx=18, pady=(8, 10))
         self.header = top
 
         def activate_banner(_event):
             self.update_banner.invoke()
             return "break"
+
+        self.traffic_lights = TrafficLights(
+            top, on_close=self.close, on_minimize=self.iconify,
+            on_zoom=self._toggle_zoom_window, bg_key="ambient")
+        self.traffic_lights.pack(side=LEFT, padx=(0, 12))
 
         self._brand_icon = None
         try:
@@ -175,20 +245,24 @@ class MainWindow(Tk):
                 side=LEFT, padx=(0, 10))
         brand = ttk.Frame(top, style="HeaderFill.TFrame")
         brand.pack(side=LEFT)
-        ttk.Label(brand, text="JinFlow",
-                  style="HeaderTitle.TLabel").pack(anchor="w")
+        title_row = ttk.Frame(brand, style="HeaderFill.TFrame")
+        title_row.pack(anchor="w")
+        ttk.Label(title_row, text="JinFlow",
+                  style="HeaderTitle.TLabel").pack(side=LEFT)
+        ttk.Label(title_row, text="  LIQUID GLASS v%s" % __version__,
+                  style="HeaderBadge.TLabel").pack(side=LEFT, pady=(4, 0))
         ttk.Label(brand, text="配置编辑 · 实时终端监控",
                   style="HeaderMuted.TLabel").pack(anchor="w")
 
         spacer = ttk.Frame(top, style="HeaderFill.TFrame")
         spacer.pack(side=LEFT, fill=X, expand=True)
 
-        conn = ttk.Frame(top, style="Pill.TFrame", padding=(10, 6))
+        conn = ttk.Frame(top, style="Pill.TFrame", padding=(11, 6))
         conn.pack(side=LEFT, padx=(0, 8))
         self.conn_text = ttk.Label(conn, text="●  实时监控已连接", style="Connected.TLabel")
         self.conn_text.pack(side=LEFT)
 
-        clock = ttk.Frame(top, style="Pill.TFrame", padding=(10, 6))
+        clock = ttk.Frame(top, style="Pill.TFrame", padding=(11, 6))
         clock.pack(side=LEFT, padx=(0, 8))
         self.clock_var = StringVar(value="--:--:--")
         ttk.Label(clock, text="北京时间 ", style="CardMuted.TLabel").pack(side=LEFT, padx=(0, 6))
@@ -213,7 +287,7 @@ class MainWindow(Tk):
 
     def _build_taskbar(self):
         inner = ttk.Frame(self, style="Glass.TFrame", padding=(12, 8))
-        inner.pack(fill=X, padx=20, pady=(0, 12))
+        inner.pack(fill=X, padx=18, pady=(0, 10))
         ttk.Label(inner, text="多开任务", style="Teal.TLabel").pack(
             side=LEFT, padx=(0, 8))
         self.task_buttons = ttk.Frame(inner, style="Card.TFrame")
@@ -235,38 +309,87 @@ class MainWindow(Tk):
 
     def _build_cards(self):
         cards = ttk.Frame(self)
-        cards.pack(fill=X, padx=20, pady=(0, 12))
+        cards.pack(fill=X, padx=18, pady=(0, 10))
         self.cards = {}
-        specs = [("state", "运行状态", "空闲", "尚未启动脚本"),
-                 ("count", "距开放 / 倒计时", "--", "开放时间未知"),
-                 ("attempt", "提交尝试", "0", "待提交字段 0 项"),
-                 ("offset", "服务器时钟偏差", "--", "进程未启动"),
-                 ("last", "最新反馈", "--", "自动应答 0 次")]
-        for i, (key, label, value, note) in enumerate(specs):
-            c = StatusCard(cards, label, note)
+        specs = [("state", "运行状态", "空闲", "尚未启动脚本", "aurora_emerald"),
+                 ("count", "距开放 / 倒计时", "--", "开放时间未知", "amber"),
+                 ("attempt", "提交尝试", "0", "待提交字段 0 项", "aurora_cyan"),
+                 ("offset", "服务器时钟偏差", "--", "进程未启动", "aurora_purple"),
+                 ("last", "最新反馈", "--", "自动应答 0 次", "blue")]
+        for i, (key, label, value, note, accent) in enumerate(specs):
+            c = StatusCard(cards, label, note, accent_key=accent)
             c.value.configure(text=value)
             c.grid(row=0, column=i, sticky="nsew",
-                   padx=(0 if i == 0 else 5, 0 if i == len(specs) - 1 else 5))
+                   padx=(0 if i == 0 else 6, 0 if i == len(specs) - 1 else 6))
             cards.columnconfigure(i, weight=1, uniform="status")
             self.cards[key] = c
 
     def _build_main(self):
         main = ttk.Frame(self)
-        main.pack(fill=BOTH, expand=True, padx=20, pady=(0, 16))
+        main.pack(fill=BOTH, expand=True, padx=18, pady=(0, 8))
         self.main_pane = tk.PanedWindow(
             main, orient=tk.HORIZONTAL, borderwidth=0, sashwidth=8,
             sashrelief="flat", opaqueresize=False, background=PALETTE["border"])
         self.main_pane.pack(fill=BOTH, expand=True)
-        self.left_scroll = ScrollableFrame(self.main_pane)
+        self._left_wrap_labels = []
+        self.left_scroll = ScrollableFrame(
+            self.main_pane, on_width_change=self._on_left_width_changed)
         self.term_frame = ttk.Frame(self.main_pane)
-        self.main_pane.add(self.left_scroll, width=420, minsize=360,
+        self.main_pane.add(self.left_scroll, width=430, minsize=360,
                            stretch="never")
         self.main_pane.add(self.term_frame, minsize=390, stretch="always")
+        self._build_left_nav()
         self._build_console()
         self._build_info()
         self._build_logs()
         # 所有左栏控件创建完成后，统一挂上滚轮/触控板/触摸滚动支持
         self.left_scroll.bind_wheel_tree()
+
+    def _build_left_nav(self):
+        """左栏顶部快捷锚点条：长表单下可一键定位运行配置、信息档案、字段与底部保存。"""
+        bar = tk.Frame(self.left_scroll.body, bg=PALETTE["surface"],
+                       highlightbackground=PALETTE["border"],
+                       highlightthickness=1, padx=8, pady=6)
+        bar.pack(fill=X, pady=(0, 10))
+        self._left_nav_bar = bar
+        ttk.Label(bar, text="快速定位", style="InsetKey.TLabel").pack(
+            side=LEFT, padx=(0, 8))
+        for label, target_fn in (
+                ("运行配置", lambda: self.left_scroll.scroll_to_top()),
+                ("信息档案", lambda: self.left_scroll.scroll_to_widget(
+                    getattr(self, "_profile_section", None))),
+                ("填写字段", lambda: self.left_scroll.scroll_to_widget(
+                    getattr(self, "fields_box", None))),
+                ("底部保存", lambda: self.left_scroll.scroll_to_bottom())):
+            ttk.Button(bar, text=label, style="NavPill.TButton",
+                       command=target_fn).pack(side=LEFT, padx=2)
+
+    def _build_dock(self):
+        self.dock = LiquidDock(self, [
+            ("◫", "预览提交", PALETTE["aurora_cyan"], self._preview),
+            ("＋", "新建任务", PALETTE["aurora_emerald"], self._new_task),
+            ("✓", "保存信息", PALETTE["teal"], lambda: self._save_config(False)),
+            ("⌂", "数据目录", PALETTE["aurora_purple"], self._open_data_dir),
+            ("↻", "检查更新", PALETTE["blue"], self._show_update),
+            ("⚙", "设置", PALETTE["muted"], self._show_settings),
+        ])
+        self.dock.pack(fill=X, padx=18, pady=(0, 10))
+
+    def _on_left_width_changed(self, width):
+        wrap = max(240, int(width) - 42)
+        kept = []
+        for label in self._left_wrap_labels:
+            try:
+                if label.winfo_exists():
+                    label.configure(wraplength=wrap)
+                    kept.append(label)
+            except tk.TclError:
+                pass
+        self._left_wrap_labels = kept
+
+    def _register_wrap_label(self, label):
+        self._left_wrap_labels.append(label)
+        return label
 
     def _build_overlays(self):
         self._build_toast()
@@ -276,7 +399,7 @@ class MainWindow(Tk):
     # -------------------- 运行配置（左栏） --------------------
     def _build_console(self):
         outer, body, _tag = self._panel(self.left_scroll.body, "运行配置",
-                                       "原脚本参数")
+                                       "原脚本参数", fast_scroll=True)
         outer.pack(fill=X, pady=(0, 12))
         ttk.Label(body, text="本次表单链接（完整 URL 或末尾 token）",
                   style="CardMuted.TLabel").pack(anchor="w")
@@ -287,9 +410,10 @@ class MainWindow(Tk):
         self.link_entry.pack(side=LEFT, fill=X, expand=True)
         ttk.Button(row, text="读取表单",
                    command=lambda: self._load_form(False)).pack(side=LEFT, padx=(6, 0))
-        ttk.Label(body, text="每次活动链接不同，读取后自动按本次表单结构生成下方填写项。"
-                  "粘贴完整 URL（如 https://jsj.top/f/xxxxx）或末尾 token。",
-                  style="CardHint.TLabel", wraplength=390).pack(anchor="w", pady=(4, 10))
+        self._register_wrap_label(ttk.Label(
+            body, text="每次活动链接不同，读取后自动按本次表单结构生成下方填写项。"
+            "粘贴完整 URL（如 https://jsj.top/f/xxxxx）或末尾 token。",
+            style="CardHint.TLabel", wraplength=380)).pack(anchor="w", pady=(4, 10))
 
         grid = ttk.Frame(body, style="Inset.TFrame", padding=(10, 8))
         grid.pack(fill=X)
@@ -304,8 +428,9 @@ class MainWindow(Tk):
                           wraplength=280, justify=LEFT)
             v.grid(row=i, column=1, sticky="w", padx=10, pady=2)
             self.form_labels[k] = v
-        self.warn_label = ttk.Label(body, text="", style="Warnbox.TLabel",
-                                    wraplength=350, justify=LEFT, padding=(10, 8))
+        self.warn_label = self._register_wrap_label(ttk.Label(
+            body, text="", style="Warnbox.TLabel",
+            wraplength=350, justify=LEFT, padding=(10, 8)))
 
         ttk.Label(body, text="运行方式", style="CardMuted.TLabel").pack(
             anchor="w", pady=(12, 4))
@@ -349,9 +474,10 @@ class MainWindow(Tk):
             grid3.columnconfigure(i, weight=1)
             ttk.Entry(cell, textvariable=var).pack(fill=X)
             ttk.Label(cell, text=label, style="CardHint.TLabel").pack(anchor="w")
-        ttk.Label(body, text="提前量为正数＝开放前开始冲；默认 -6 表示开放后 6 秒起跑"
-                  "（原脚本默认值）。", style="CardHint.TLabel",
-                  wraplength=390).pack(anchor="w", pady=(6, 10))
+        self._register_wrap_label(ttk.Label(
+            body, text="提前量为正数＝开放前开始冲；默认 -6 表示开放后 6 秒起跑"
+            "（原脚本默认值）。", style="CardHint.TLabel",
+            wraplength=380)).pack(anchor="w", pady=(6, 10))
 
         btns = ttk.Frame(body, style="Card.TFrame")
         btns.pack(fill=X)
@@ -370,6 +496,7 @@ class MainWindow(Tk):
         idx = self.time_mode_cb.current()
         if 0 <= idx < len(TIME_MODE_TEXTS):
             self.time_mode_var.set(str(idx + 1))
+        self._clear_combobox_selection(self.time_mode_cb)
 
     def _set_time_mode(self, value):
         try:
@@ -379,20 +506,22 @@ class MainWindow(Tk):
         idx = max(0, min(len(TIME_MODE_TEXTS) - 1, idx))
         self.time_mode_var.set(str(idx + 1))
         self.time_mode_cb.current(idx)
+        self._clear_combobox_selection(self.time_mode_cb)
 
     # -------------------- 报名信息（左栏） --------------------
     def _build_info(self):
         outer, body, tag_label = self._panel(self.left_scroll.body, "报名信息",
-                                             "按表单结构动态生成")
-        outer.pack(fill=X)
+                                             "按表单结构动态生成", fast_scroll=True)
+        outer.pack(fill=X, pady=(0, 8))
         self.field_tag = tag_label
 
-        prof = tk.Frame(body, bg=PALETTE["bg"],
+        prof = tk.Frame(body, bg=PALETTE["surface"],
                         highlightbackground=PALETTE["border"], highlightthickness=1,
                         padx=10, pady=9)
         prof.pack(fill=X, pady=(0, 12))
+        self._profile_section = prof
         tk.Label(prof, text="个人信息档案 · 保存多套，一键切换",
-                 bg=PALETTE["bg"], fg=PALETTE["teal"],
+                 bg=PALETTE["surface"], fg=PALETTE["teal"],
                  font=(font_family(), 9, "bold")).pack(anchor="w", pady=(0, 8))
 
         profile_select_row = ttk.Frame(prof, style="Card.TFrame")
@@ -427,8 +556,9 @@ class MainWindow(Tk):
         ttk.Button(row2, text="把当前信息存为新档案",
                    style="SmPrimary.TButton",
                    command=self._add_profile).pack(side=LEFT, padx=(6, 0))
-        self.profile_hint = ttk.Label(prof, text="", style="CardHint.TLabel",
-                                      wraplength=390, justify=LEFT)
+        self.profile_hint = self._register_wrap_label(ttk.Label(
+            prof, text="", style="InsetKey.TLabel",
+            wraplength=360, justify=LEFT))
         self.profile_hint.pack(anchor="w", pady=(8, 0))
 
         self.fields_box = ttk.Frame(body, style="Card.TFrame")
@@ -441,9 +571,10 @@ class MainWindow(Tk):
                    command=lambda: self._save_config(False)).pack(side=LEFT)
         ttk.Button(bottom, text="重新载入", command=self._reload_config) \
             .pack(side=LEFT, padx=6)
-        ttk.Label(body, text="保存后写入「报名信息.json」；联动隐藏的字段不会写入，"
-                 "与原脚本行为一致。", style="CardHint.TLabel",
-                 wraplength=390).pack(anchor="w", pady=(8, 0))
+        self._register_wrap_label(ttk.Label(
+            body, text="保存后写入「报名信息.json」；联动隐藏的字段不会写入，"
+            "与原脚本行为一致。", style="CardHint.TLabel",
+            wraplength=380)).pack(anchor="w", pady=(8, 0))
 
     # -------------------- 实时终端（右栏） --------------------
     def _build_logs(self):
@@ -491,13 +622,13 @@ class MainWindow(Tk):
         # Toast remains inside the main toplevel. A separate overrideredirect
         # window can become a new macOS Space/focus target in full-screen mode.
         outer = tk.Frame(self, bg=PALETTE["glass"],
-                         highlightbackground=PALETTE["border"],
+                         highlightbackground=PALETTE["border_hover"],
                          highlightthickness=1)
-        accent = tk.Frame(outer, bg=PALETTE["teal"], width=3)
+        accent = tk.Frame(outer, bg=PALETTE["aurora_cyan"], width=4)
         accent.pack(side=LEFT, fill=Y)
         label = tk.Label(outer, text="", bg=PALETTE["surface2"],
                          fg=PALETTE["text"], font=(font_family(), 10),
-                         wraplength=360, justify=LEFT, padx=12, pady=10)
+                         wraplength=360, justify=LEFT, padx=14, pady=10)
         label.pack(side=LEFT, fill=BOTH, expand=True)
         self.toast_win = outer
         self.toast_accent = accent
@@ -506,31 +637,41 @@ class MainWindow(Tk):
     def _build_preview_window(self):
         win = tk.Toplevel(self)
         win.title("本次将提交的信息（按联动规则自动选取）")
-        win.geometry("640x420")
+        win.geometry("680x440")
         win.configure(bg=PALETTE["bg"])
         win.withdraw()
+        SpecularBar(win, height=2, bg_key="bg").pack(fill=X, padx=14, pady=(2, 0))
+        head = ttk.Frame(win, style="Header.TFrame", padding=(14, 10))
+        head.pack(fill=X, padx=14, pady=(8, 4))
+        ttk.Label(head, text="本次将提交的信息（按联动规则自动选取）",
+                  style="HeaderTitle.TLabel").pack(anchor="w")
+        ttk.Label(head, text="仅显示当前可见且将参与提交的字段与编码值（尚未发送）。",
+                  style="HeaderMuted.TLabel").pack(anchor="w", pady=(2, 0))
+        body = ttk.Frame(win, style="Glass.TFrame", padding=(10, 10))
+        body.pack(fill=BOTH, expand=True, padx=14, pady=(4, 14))
         cols = ("field", "display", "value")
-        self.preview_tree = ttk.Treeview(win, columns=cols, show="headings")
-        for col, name, width in [("field", "字段", 140),
-                                 ("display", "显示值", 200),
-                                 ("value", "提交值", 220)]:
+        self.preview_tree = ttk.Treeview(body, columns=cols, show="headings")
+        for col, name, width in [("field", "字段", 150),
+                                 ("display", "显示值", 210),
+                                 ("value", "提交值", 240)]:
             self.preview_tree.heading(col, text=name)
             self.preview_tree.column(col, width=width, anchor="w")
-        sb = ttk.Scrollbar(win, orient="vertical",
+        sb = ttk.Scrollbar(body, orient="vertical",
                            command=self.preview_tree.yview)
         self.preview_tree.configure(yscrollcommand=sb.set)
-        self.preview_tree.pack(side=LEFT, fill=BOTH, expand=True, padx=12, pady=12)
-        sb.pack(side=RIGHT, fill=Y, pady=12)
+        self.preview_tree.pack(side=LEFT, fill=BOTH, expand=True)
+        sb.pack(side=RIGHT, fill=Y, padx=(4, 0))
         win.protocol("WM_DELETE_WINDOW", win.withdraw)
         self.preview_window = win
 
     def _build_settings(self):
-        """附加设置与关于：不占用主界面，从「帮助」菜单打开。"""
+        """附加设置与关于：不占用主界面，从「帮助」菜单或底部 Dock 打开。"""
         win = tk.Toplevel(self)
         win.title("设置与关于")
-        win.geometry("660x560")
+        win.geometry("680x600")
         win.configure(bg=PALETTE["bg"])
         win.withdraw()
+        SpecularBar(win, height=2, bg_key="bg").pack(fill=X, padx=14, pady=(2, 0))
         parent = ttk.Frame(win, padding=14)
         parent.pack(fill=BOTH, expand=True)
         parent.columnconfigure(0, weight=1)
@@ -656,7 +797,9 @@ class MainWindow(Tk):
             delay = 100
         now = now_beijing()
         clock = now.strftime("%Y-%m-%d %H:%M:%S")
-        transitioning = self._window_transition_after is not None
+        left_scroll = self.__dict__.get("left_scroll")
+        scrolling = bool(left_scroll is not None and left_scroll.is_scrolling)
+        transitioning = self._window_transition_after is not None or scrolling
         if clock != self._last_clock:
             self.clock_var.set(format_beijing_time(now))
             self._last_clock = clock
@@ -1084,6 +1227,7 @@ class MainWindow(Tk):
                       style="CardHint.TLabel").grid(row=0, column=0, sticky="w")
             self.left_scroll.bind_wheel_tree()
             return
+        wrap_width = max(240, (self.left_scroll._canvas_width or 420) - 46)
         for i, f in enumerate(self.field_defs):
             row = ttk.Frame(self.fields_box, style="Card.TFrame", padding=(6, 5))
             row.grid(row=i, column=0, sticky="ew", pady=2)
@@ -1092,24 +1236,37 @@ class MainWindow(Tk):
             choices = f.get("choices") or []
             var = StringVar()
             if choices and not f["multi"]:
-                w = ttk.Combobox(row, textvariable=var, state="normal",
+                w = ttk.Combobox(row, textvariable=var, state="readonly",
                                  values=[n for _v, n in choices])
                 w.bind("<<ComboboxSelected>>",
-                       lambda _e: self._refresh_visibility())
+                       lambda _e, cb=w: self._on_field_combobox_selected(cb))
+                if not f.get("required"):
+                    def clear_optional(_e, v=var, cb=w):
+                        v.set("")
+                        self._clear_combobox_selection(cb)
+                        self._refresh_visibility()
+                        return "break"
+                    w.bind("<BackSpace>", clear_optional)
+                    w.bind("<Delete>", clear_optional)
             else:
                 w = ttk.Entry(row, textvariable=var)
                 w.bind("<KeyRelease>", lambda _e: self._refresh_visibility())
             w.grid(row=1, column=0, sticky="ew", pady=(3, 0))
             row.columnconfigure(0, weight=1)
             if choices:
-                ttk.Label(row, text="可选项：" + " / ".join(n for _v, n in choices),
-                          style="CardHint.TLabel", wraplength=380) \
-                    .grid(row=2, column=0, sticky="w", pady=(2, 0))
+                hint = ttk.Label(row, text="可选项：" + " / ".join(n for _v, n in choices),
+                                 style="CardHint.TLabel", wraplength=wrap_width)
+                hint.grid(row=2, column=0, sticky="w", pady=(2, 0))
+                self._register_wrap_label(hint)
             self.field_widgets[f["api"]] = {"widget": w, "field": f, "var": var}
             self.field_rows[f["api"]] = row
         # 动态字段控件是新建的，需要重新挂滚动支持
         self.left_scroll.bind_wheel_tree()
         self._load_values()
+        self._refresh_visibility()
+
+    def _on_field_combobox_selected(self, widget):
+        self._clear_combobox_selection(widget)
         self._refresh_visibility()
 
     def _codes(self):
@@ -1121,13 +1278,27 @@ class MainWindow(Tk):
                 continue
             raw = item["var"].get().strip()
             name_map = {n: v for v, n in choices}
+            stripped_map = {str(n).strip(): v for v, n in choices}
+            code_set = {str(v) for v, _n in choices}
             if f["multi"]:
-                codes = [name_map[x.strip()] for x in raw.replace("，", ",").split(",")
-                         if x.strip() in name_map]
+                codes = []
+                for x in raw.replace("，", ",").split(","):
+                    tok = x.strip()
+                    if tok in name_map:
+                        codes.append(name_map[tok])
+                    elif tok in stripped_map:
+                        codes.append(stripped_map[tok])
+                    elif tok in code_set:
+                        codes.append(tok)
                 if codes:
                     out[api] = codes
-            elif raw in name_map:
-                out[api] = name_map[raw]
+            else:
+                if raw in name_map:
+                    out[api] = name_map[raw]
+                elif raw in stripped_map:
+                    out[api] = stripped_map[raw]
+                elif raw in code_set:
+                    out[api] = raw
         return out
 
     def _refresh_visibility(self):
@@ -1141,14 +1312,27 @@ class MainWindow(Tk):
                 row.grid()
             else:
                 row.grid_remove()
+        if hasattr(self, "left_scroll"):
+            self.left_scroll._on_configure(None)
 
     def _load_values(self):
         for api, item in self.field_widgets.items():
-            v = self.cfg.get(item["field"]["label"])
+            f = item["field"]
+            v = self.cfg.get(f["label"])
             if v is None:
+                item["var"].set("")
+                self._clear_combobox_selection(item["widget"])
                 continue
-            item["var"].set("，".join(str(x) for x in v)
-                            if isinstance(v, list) else str(v))
+            choices = f.get("choices") or []
+            if choices and not f["multi"]:
+                normalized = self._normalize_choice_value(f, v)
+                item["var"].set(normalized)
+                self._clear_combobox_selection(item["widget"])
+            elif isinstance(v, list):
+                code_to_name = {str(val): n for val, n in choices}
+                item["var"].set("，".join(code_to_name.get(str(x), str(x)) for x in v))
+            else:
+                item["var"].set(str(v))
         self._refresh_visibility()
 
     def _collect_values(self):
@@ -1162,10 +1346,13 @@ class MainWindow(Tk):
             raw = item["var"].get().strip()
             if not raw:
                 continue
+            choices = f.get("choices") or []
             if f["multi"]:
                 values[f["label"]] = [x.strip() for x in
                                       raw.replace("，", ",").split(",")
                                       if x.strip()]
+            elif choices:
+                values[f["label"]] = self._normalize_choice_value(f, raw)
             else:
                 values[f["label"]] = raw
         return values
@@ -1177,6 +1364,8 @@ class MainWindow(Tk):
         if r["ok"]:
             self.cfg = r["cfg"]
             self.manager.get(self.active_task).cfg["link"] = self.link_var.get().strip()
+            for item in self.field_widgets.values():
+                self._clear_combobox_selection(item["widget"])
             if not silent:
                 self._toast("报名信息已保存并备份", "ok")
         elif not silent:
@@ -1260,6 +1449,7 @@ class MainWindow(Tk):
             self.profile_sel.current(ids.index(target))
         else:
             self.profile_sel.set("")
+        self._clear_combobox_selection(self.profile_sel)
         self._profiles_loading = False
         n = len(ids)
         for b in self.profile_btns.values():
@@ -1280,9 +1470,15 @@ class MainWindow(Tk):
 
     def _select_profile(self, pid):
         if pid in self.profile_ids:
-            self.profile_sel.current(self.profile_ids.index(pid))
+            self._profiles_loading = True
+            try:
+                self.profile_sel.current(self.profile_ids.index(pid))
+                self._clear_combobox_selection(self.profile_sel)
+            finally:
+                self._profiles_loading = False
 
     def _on_profile_select(self, _event):
+        self._clear_combobox_selection(self.profile_sel)
         if not self._profiles_loading:
             self._apply_profile()
 
@@ -1498,8 +1694,15 @@ class MainWindow(Tk):
             cb = ttk.Combobox(dlg, textvariable=var, values=names,
                               state="readonly")
             cb.pack(fill=X, padx=16, pady=6)
-            cb.current(0)
-            var.set(names[0])
+            default = req.get("default")
+            code_to_name = {str(v): n for v, n in choices}
+            default_name = code_to_name.get(str(default), str(default or ""))
+            idx = names.index(default_name) if default_name in names else 0
+            cb.current(idx)
+            var.set(names[idx])
+            self._clear_combobox_selection(cb)
+            cb.bind("<<ComboboxSelected>>",
+                    lambda _e, w=cb: self._clear_combobox_selection(w))
         else:
             ttk.Label(dlg, text=("多个值用逗号分隔；可选项：" + " / ".join(names[:12]))
                       if names else "请输入内容：", style="Hint.TLabel",

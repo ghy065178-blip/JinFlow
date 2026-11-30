@@ -123,6 +123,15 @@ class ThemeTest(unittest.TestCase):
                         self.assertEqual(window.link_var.get(), "EXAMPLE")
                         self.assertIn("主题测试", window.log_view.text())
                 self.assertIs(window.left_scroll.master, window.term_frame.master)
+                self.assertTrue(hasattr(window, "specular_bar"))
+                self.assertTrue(hasattr(window, "traffic_lights"))
+                self.assertTrue(hasattr(window, "dock"))
+                # 验证 Liquid Glass 卡片 Hover 态切换正常
+                card = window.cards["state"]
+                card._apply_hover(True)
+                self.assertEqual(card.cget("style"), "GlassHover.TFrame")
+                card._apply_hover(False)
+                self.assertEqual(card.cget("style"), "Glass.TFrame")
             finally:
                 window.destroy()
 

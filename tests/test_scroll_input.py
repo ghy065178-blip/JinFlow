@@ -25,6 +25,8 @@ def frame_with(yview=(0.0, 0.5), windowing_system="win32"):
     frame.canvas = MagicMock()
     frame.canvas.yview.return_value = yview
     frame._pan_active = False
+    frame._scrollbar_dragging = False
+    frame._wheel_active_until = 0.0
     frame._windowing_system = windowing_system
     frame._wheel_pixels = 0
     frame._wheel_after = None
@@ -122,6 +124,14 @@ class ScrollInputTest(unittest.TestCase):
         f._on_pan_move(SimpleNamespace(y_root=96))
         self.assertEqual([call.args[0] for call in f.canvas.yview_scroll.call_args_list],
                          [3, 1])
+
+    def test_scrollbar_drag_marks_scroll_active_and_releases(self):
+        f = frame_with()
+        self.assertFalse(f.is_scrolling)
+        f._on_scrollbar_press(None)
+        self.assertTrue(f.is_scrolling)
+        f._on_scrollbar_release(None)
+        self.assertFalse(f.is_scrolling)
 
 
 class ScrollWiringTest(unittest.TestCase):

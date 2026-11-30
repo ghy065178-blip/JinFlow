@@ -10,6 +10,7 @@ from .. import __release_revision__, __version__
 from ..update import client, service
 from ..update.errors import UpdateError
 from .theme import PALETTE, font_family
+from .widgets import SpecularBar
 
 
 PROGRESS_LABELS = {
@@ -63,11 +64,12 @@ class UpdateDialog(tk.Toplevel):
 
     # -------------------- 界面 --------------------
     def _build(self):
-        head = ttk.Frame(self, padding=(16, 14, 16, 8))
-        head.pack(fill=X)
-        ttk.Label(head, text="检查更新与升级", style="Title.TLabel").pack(anchor="w")
+        SpecularBar(self, height=2, bg_key="bg").pack(fill=X, padx=16, pady=(2, 0))
+        head = ttk.Frame(self, style="Header.TFrame", padding=(14, 10))
+        head.pack(fill=X, padx=16, pady=(8, 6))
+        ttk.Label(head, text="检查更新与升级", style="HeaderTitle.TLabel").pack(anchor="w")
         ttk.Label(head, text="仅在执行检查/升级时访问 GitHub；下载包会校验 SHA256，"
-                  "不会上传任何报名信息。", style="Muted.TLabel") \
+                  "不会上传任何报名信息。", style="HeaderMuted.TLabel") \
             .pack(anchor="w", pady=(4, 0))
 
         grid = ttk.LabelFrame(self, text="版本信息", padding=12)
