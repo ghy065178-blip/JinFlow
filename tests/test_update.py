@@ -5,6 +5,7 @@
 安装/切换与回滚、界面与 CLI 入口、发布配置一致性。全部测试不依赖真实网络，
 使用合成清单与合成发布包。
 """
+import gc
 import hashlib
 import io
 import json
@@ -696,6 +697,9 @@ class EndToEndUpdateTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        # 在启动后台 HTTP 线程前于主线程回收前序 GUI 测试残留的 Tk Variable，
+        # 避免 Python 3.12 后台线程触发 GC 导致 Tcl_AsyncDelete SIGABRT。
+        gc.collect()
         cls.package = synthetic_package_bytes()
         cls.digest = hashlib.sha256(cls.package).hexdigest()
         cls.asset = mf.asset_names(TARGET)["zip"]

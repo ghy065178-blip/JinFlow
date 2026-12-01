@@ -7,6 +7,7 @@
   * 全部下拉框（动态单选字段、个人信息档案、目标开放时间来源、缺项补充弹窗）
     的保存、重载、切换档案、编码回显、空值清理与编辑态均保持一致可靠。
 """
+import gc
 import json
 import os
 import tempfile
@@ -55,6 +56,7 @@ class DropdownIntegrityTest(unittest.TestCase):
             if "display" in str(exc).lower():
                 self.skipTest(str(exc))
             raise
+        self.addCleanup(gc.collect)
         self.addCleanup(win.destroy)
         win.form = _sample_form()
         win.link_var.set("https://jsj.top/f/EXAMPLE")

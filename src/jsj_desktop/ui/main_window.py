@@ -2011,4 +2011,9 @@ class MainWindow(Tk):
             images.clear()
         if "_brand_icon" in self.__dict__:
             self._brand_icon = None
+        for attr in ("field_widgets", "field_rows", "_task_buttons_map",
+                     "cards", "header_theme_widgets", "_left_wrap_labels"):
+            box = self.__dict__.get(attr)
+            if isinstance(box, (dict, list)):
+                box.clear()
         super().destroy()
