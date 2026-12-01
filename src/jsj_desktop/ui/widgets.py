@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""通用界面组件：可滚动容器、液态玻璃状态卡、交通灯栏、悬浮 Dock、彩色日志视图。"""
+"""通用界面组件：可滚动容器、Chrono Carbon 时计状态卡、交通灯栏、嵌入式快捷工具栏、彩色日志视图。"""
 import re
 import time
 import tkinter as tk
 from tkinter import ttk
 
-from .theme import LEVEL_COLORS, PALETTE, font_family, mono_font_family
+from .theme import LEVEL_COLORS, PALETTE, _tint, font_family, mono_font_family
 
 
 class ScrollableFrame(ttk.Frame):
@@ -27,8 +27,6 @@ class ScrollableFrame(ttk.Frame):
       * bind_wheel_tree() 幂等，动态重建字段控件后重新调用即可。
     """
 
-    # 这些是非交互容器/标签，才接管拖拽平移；输入、下拉、复选、按钮等不接管，
-    # 避免破坏选择文本、下拉选择、点击等原有交互。
     PANNABLE = (tk.Frame, ttk.Frame, tk.Label, ttk.Label, tk.Canvas)
 
     def __init__(self, parent, on_width_change=None, **kwargs):
@@ -249,7 +247,7 @@ class ScrollableFrame(ttk.Frame):
 
 
 class SpecularBar(tk.Canvas):
-    """macOS Liquid Glass 顶部 1px-2px 极光高光光泽条（.specular-line）。"""
+    """Chrono Carbon 顶部 2px 对称单色钨金琥珀横向衰减微光条。"""
 
     def __init__(self, parent, height=2, bg_key="bg", **kwargs):
         self._bg_key = bg_key
@@ -267,13 +265,13 @@ class SpecularBar(tk.Canvas):
             self.delete("all")
             w = max(self.winfo_width(), 240)
             h = max(self.winfo_height(), 2)
-            # 横向 5 段极光渐变：透明 -> 青 -> 亮白高光 -> 紫 -> 透明
+            soft = _tint(bg, p["specular"], 0.35)
             segments = (
-                (0.08, 0.28, p["aurora_cyan"]),
+                (0.08, 0.28, soft),
                 (0.28, 0.44, p["specular"]),
                 (0.44, 0.56, p["glass_highlight"]),
-                (0.56, 0.72, p["aurora_purple"]),
-                (0.72, 0.92, p["aurora_emerald"]),
+                (0.56, 0.72, p["specular"]),
+                (0.72, 0.92, soft),
             )
             for start, end, color in segments:
                 self.create_rectangle(int(w * start), 0, int(w * end), h,
@@ -290,7 +288,7 @@ class TrafficLights(tk.Canvas):
         self._bg_key = bg_key
         self._callbacks = (on_close, on_minimize, on_zoom)
         self._hovered = False
-        super().__init__(parent, width=62, height=20, highlightthickness=0,
+        super().__init__(parent, width=58, height=20, highlightthickness=0,
                          borderwidth=0, cursor="hand2",
                          background=PALETTE.get(bg_key, PALETTE["ambient"]),
                          **kwargs)
@@ -306,9 +304,9 @@ class TrafficLights(tk.Canvas):
             self.configure(background=p.get(self._bg_key, p["ambient"]))
             self.delete("all")
             specs = (
-                (10, "#FF5F56", "#E0443E", "×"),
-                (30, "#FFBD2E", "#DEA123", "−"),
-                (50, "#27C93F", "#1AAB29", "+"),
+                (9, "#FF5F56", "#E0443E", "×"),
+                (28, "#FFBD2E", "#DEA123", "−"),
+                (47, "#27C93F", "#1AAB29", "+"),
             )
             for cx, fill, edge, glyph in specs:
                 r = 6
@@ -329,9 +327,9 @@ class TrafficLights(tk.Canvas):
         self._draw(PALETTE)
 
     def _on_click(self, event):
-        if event.x < 20:
+        if event.x < 19:
             idx = 0
-        elif event.x < 40:
+        elif event.x < 38:
             idx = 1
         else:
             idx = 2
@@ -341,23 +339,38 @@ class TrafficLights(tk.Canvas):
 
 
 class StatusCard(ttk.Frame):
-    """液态玻璃指标卡片：带顶部极光装饰线与 Hover 悬浮高亮反馈。"""
+    """Chrono Carbon 精密时计遥测卡：支持 Hero 主倒计时卡、右上角微标签与 Hover 抬升态。"""
 
-    def __init__(self, parent, key, note="", accent_key="aurora_cyan"):
-        super().__init__(parent, style="Glass.TFrame", padding=(13, 10))
-        self._accent_key = accent_key
+    def __init__(self, parent, key, note="", accent_key="control_border",
+                 tag="", is_hero=False):
+        self._is_hero = bool(is_hero)
+        self._accent_key = "action" if self._is_hero else accent_key
         self._hovered = False
-        self._accent = tk.Frame(self, height=2,
-                                background=PALETTE.get(accent_key, PALETTE["aurora_cyan"]))
+        base_style = "HeroGlass.TFrame" if self._is_hero else "Glass.TFrame"
+        super().__init__(parent, style=base_style, padding=(12, 9))
+
+        self._accent = tk.Frame(
+            self, height=2,
+            background=PALETTE.get(self._accent_key, PALETTE["control_border"]))
         self._accent.pack(fill="x", pady=(0, 6))
-        self.key_label = ttk.Label(self, text=key, style="Key.TLabel")
-        self.key_label.pack(anchor="w")
-        self.value = ttk.Label(self, text="--", style="Value.TLabel")
+
+        self._head = ttk.Frame(self, style="Card.TFrame")
+        self._head.pack(fill="x")
+        self.key_label = ttk.Label(self._head, text=key, style="Key.TLabel")
+        self.key_label.pack(side="left", anchor="w")
+        self.tag_label = ttk.Label(self._head, text=tag, style="CardTag.TLabel")
+        if tag:
+            self.tag_label.pack(side="right", anchor="e")
+
+        val_style = "HeroValue.TLabel" if self._is_hero else "Value.TLabel"
+        self.value = ttk.Label(self, text="--", style=val_style)
         self.value.pack(anchor="w", pady=(3, 1))
         self.note = ttk.Label(self, text=note, style="CardMuted.TLabel")
         self.note.pack(anchor="w")
-        self._color = PALETTE["text"]
-        for widget in (self, self._accent, self.key_label, self.value, self.note):
+        self._color = PALETTE["teal_text"] if self._is_hero else PALETTE["text"]
+
+        for widget in (self, self._accent, self._head, self.key_label,
+                       self.tag_label, self.value, self.note):
             widget.bind("<Enter>", self._on_enter, add="+")
             widget.bind("<Leave>", self._on_leave, add="+")
 
@@ -366,10 +379,17 @@ class StatusCard(ttk.Frame):
             return
         self._hovered = hovered
         try:
-            self.configure(style="GlassHover.TFrame" if hovered else "Glass.TFrame")
+            if self._is_hero:
+                frame_style = "HeroGlassHover.TFrame" if hovered else "HeroGlass.TFrame"
+                val_style = "HeroValueHover.TLabel" if hovered else "HeroValue.TLabel"
+            else:
+                frame_style = "GlassHover.TFrame" if hovered else "Glass.TFrame"
+                val_style = "ValueHover.TLabel" if hovered else "Value.TLabel"
+            self.configure(style=frame_style)
+            self._head.configure(style="CardHover.TFrame" if hovered else "Card.TFrame")
             self.key_label.configure(style="KeyHover.TLabel" if hovered else "Key.TLabel")
-            self.value.configure(style="ValueHover.TLabel" if hovered else "Value.TLabel",
-                                 foreground=self._color)
+            self.tag_label.configure(style="CardTagHover.TLabel" if hovered else "CardTag.TLabel")
+            self.value.configure(style=val_style, foreground=self._color)
             self.note.configure(style="CardHoverMuted.TLabel" if hovered else "CardMuted.TLabel")
         except tk.TclError:
             pass
@@ -394,64 +414,68 @@ class StatusCard(ttk.Frame):
             self.value.configure(text=value)
         if note is not None and self.note.cget("text") != note:
             self.note.configure(text=str(note))
-        color = color or PALETTE["text"]
+        color = color or (PALETTE["teal_text"] if self._is_hero else PALETTE["text"])
         if color != self._color:
             self.value.configure(foreground=color)
             self._color = color
 
 
-class LiquidDock(ttk.Frame):
-    """macOS 悬浮液态玻璃快捷 Dock 栏（居中悬浮胶囊 + Hover 高亮反馈）。"""
+class LiquidDock(tk.Frame):
+    """Chrono Carbon 底部嵌入式精密快捷工具栏（通栏防遮挡，右侧显示隐私与存储状态）。"""
 
-    def __init__(self, parent, items, **kwargs):
-        super().__init__(parent, style="TFrame", **kwargs)
-        self._items = list(items)
-        self._pill = ttk.Frame(self, style="Dock.TFrame", padding=(14, 5))
-        self._pill.pack(anchor="center")
-        self._row = ttk.Frame(self._pill, style="DockFill.TFrame")
-        self._row.pack(side="left")
-        self._tip_var = tk.StringVar(value="快捷操作")
+    def __init__(self, parent, items, status_text="日志脱敏：关闭 · 本地原子存储保护", **kwargs):
+        super().__init__(parent, background=PALETTE["dock_bg"], **kwargs)
+        self._border_top = tk.Frame(self, height=1, background=PALETTE["border"])
+        self._border_top.pack(fill="x", side="top")
+
+        inner = tk.Frame(self, background=PALETTE["dock_bg"], padx=14, pady=5)
+        inner.pack(fill="x")
+        self._inner = inner
+
         self._buttons = []
-        for idx, (glyph, label, accent, cmd) in enumerate(self._items):
-            btn = self._make_item(self._row, glyph, label, accent, cmd)
+        for idx, (glyph, label, accent_key, cmd) in enumerate(items):
+            btn = self._make_item(inner, glyph, label, accent_key, cmd)
             btn.pack(side="left", padx=(0 if idx == 0 else 6, 0))
             self._buttons.append(btn)
-        sep = tk.Frame(self._pill, width=1, height=22, background=PALETTE["border"])
-        sep.pack(side="left", padx=(10, 10), fill="y")
-        self._tip = ttk.Label(self._pill, textvariable=self._tip_var,
-                              style="DockHint.TLabel", width=16, anchor="w")
-        self._tip.pack(side="left")
 
-    def _make_item(self, parent, glyph, label, accent, cmd):
-        tile = tk.Frame(parent, background=PALETTE["surface2"],
+        self._status_var = tk.StringVar(value=status_text)
+        self._status_label = ttk.Label(inner, textvariable=self._status_var,
+                                       style="DockHint.TLabel")
+        self._status_label.pack(side="right", padx=(8, 2))
+
+    def set_status(self, text):
+        self._status_var.set(str(text))
+
+    def _make_item(self, parent, glyph, label, accent_key, cmd):
+        tile = tk.Frame(parent, background=PALETTE["surface"],
                         highlightbackground=PALETTE["border"],
-                        highlightthickness=1, cursor="hand2", padx=9, pady=4)
-        icon = tk.Label(tile, text=glyph, background=PALETTE["surface2"],
-                        foreground=accent, font=(font_family(), 10, "bold"),
-                        cursor="hand2")
-        icon.pack(side="left", padx=(0, 5))
-        txt = tk.Label(tile, text=label, background=PALETTE["surface2"],
-                       foreground=PALETTE["text"], font=(font_family(), 9, "bold"),
+                        highlightthickness=1, cursor="hand2", padx=9, pady=3)
+        icon = tk.Label(tile, text=glyph, background=PALETTE["surface"],
+                        foreground=PALETTE.get(accent_key, PALETTE["teal_text"]),
+                        font=(font_family(), 9, "bold"), cursor="hand2")
+        icon.pack(side="left", padx=(0, 4))
+        txt = tk.Label(tile, text=label, background=PALETTE["surface"],
+                       foreground=PALETTE["text"], font=(font_family(), 9),
                        cursor="hand2")
         txt.pack(side="left")
 
         def on_enter(_e):
             try:
                 tile.configure(background=PALETTE["highlight"],
-                               highlightbackground=accent)
+                               highlightbackground=PALETTE["action"])
                 icon.configure(background=PALETTE["highlight"])
-                txt.configure(background=PALETTE["highlight"])
-                self._tip_var.set(label)
+                txt.configure(background=PALETTE["highlight"],
+                              foreground=PALETTE["teal_text"])
             except tk.TclError:
                 pass
 
         def on_leave(_e):
             try:
-                tile.configure(background=PALETTE["surface2"],
+                tile.configure(background=PALETTE["surface"],
                                highlightbackground=PALETTE["border"])
-                icon.configure(background=PALETTE["surface2"])
-                txt.configure(background=PALETTE["surface2"])
-                self._tip_var.set("快捷操作")
+                icon.configure(background=PALETTE["surface"])
+                txt.configure(background=PALETTE["surface"],
+                              foreground=PALETTE["text"])
             except tk.TclError:
                 pass
 
@@ -474,7 +498,7 @@ class LogView(tk.Text):
         mono = mono_font_family(parent)
         super().__init__(self.frame, wrap="word", state="disabled", borderwidth=0,
                          highlightthickness=0, font=(mono, 10), height=18,
-                         padx=14, pady=10, spacing1=2, spacing3=2, **kwargs)
+                         padx=14, pady=10, spacing1=3, spacing3=3, **kwargs)
         scrollbar = ttk.Scrollbar(self.frame, command=self.yview,
                                   style="Log.Vertical.TScrollbar")
         self.configure(yscrollcommand=scrollbar.set)

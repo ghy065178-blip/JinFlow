@@ -52,7 +52,7 @@ class MainWindow(Tk):
         self._startup_update_after = None
         self._closed = False
         self.title("JinFlow")
-        self.geometry("1360x860")
+        self.geometry("1380x860")
         self.minsize(1080, 700)
 
         self.event_queue = queue.Queue()
@@ -87,7 +87,6 @@ class MainWindow(Tk):
         self._build_menu()
         self._build_specular_top()
         self._build_header()
-        self._build_taskbar()
         self._build_cards()
         self._build_main()
         self._build_dock()
@@ -96,6 +95,7 @@ class MainWindow(Tk):
         self.mask_var.set(bool(saved.get("mask_logs", False)))
         self.autoscroll_var.set(bool(saved.get("auto_scroll", True)))
         self.update_var.set(bool(saved.get("check_update_on_startup", True)))
+        self._sync_dock_status()
         self.protocol("WM_DELETE_WINDOW", self.close)
         # 所有支持的桌面系统都合并窗口尺寸事件，避免原生重排与状态重绘互相抢占。
         self.bind("<Configure>", self._on_window_configure, add="+")
@@ -182,7 +182,7 @@ class MainWindow(Tk):
 
     def _build_specular_top(self):
         self.specular_bar = SpecularBar(self, height=2, bg_key="bg")
-        self.specular_bar.pack(fill=X, padx=24, pady=(2, 0))
+        self.specular_bar.pack(fill=X, padx=0, pady=(0, 0))
 
     # ==================== 布局 ====================
     def _build_menu(self):
@@ -217,8 +217,8 @@ class MainWindow(Tk):
         self.config(menu=menubar)
 
     def _build_header(self):
-        top = ttk.Frame(self, style="Header.TFrame", padding=(14, 9))
-        top.pack(fill=X, padx=18, pady=(8, 10))
+        top = ttk.Frame(self, style="Header.TFrame", padding=(14, 8))
+        top.pack(fill=X, padx=14, pady=(6, 8))
         self.header = top
 
         def activate_banner(_event):
@@ -228,7 +228,10 @@ class MainWindow(Tk):
         self.traffic_lights = TrafficLights(
             top, on_close=self.close, on_minimize=self.iconify,
             on_zoom=self._toggle_zoom_window, bg_key="ambient")
-        self.traffic_lights.pack(side=LEFT, padx=(0, 12))
+        self.traffic_lights.pack(side=LEFT, padx=(0, 10))
+
+        tk.Frame(top, width=1, height=24, background=PALETTE["border"]).pack(
+            side=LEFT, padx=(0, 10))
 
         self._brand_icon = None
         try:
@@ -249,27 +252,27 @@ class MainWindow(Tk):
         title_row.pack(anchor="w")
         ttk.Label(title_row, text="JinFlow",
                   style="HeaderTitle.TLabel").pack(side=LEFT)
-        ttk.Label(title_row, text="  LIQUID GLASS v%s" % __version__,
-                  style="HeaderBadge.TLabel").pack(side=LEFT, pady=(4, 0))
+        ttk.Label(title_row, text="CHRONO CARBON v%s" % __version__,
+                  style="HeaderBadge.TLabel").pack(side=LEFT, padx=(8, 0), pady=(2, 0))
         ttk.Label(brand, text="配置编辑 · 实时终端监控",
                   style="HeaderMuted.TLabel").pack(anchor="w")
 
         spacer = ttk.Frame(top, style="HeaderFill.TFrame")
         spacer.pack(side=LEFT, fill=X, expand=True)
 
-        conn = ttk.Frame(top, style="Pill.TFrame", padding=(11, 6))
+        conn = ttk.Frame(top, style="Pill.TFrame", padding=(10, 5))
         conn.pack(side=LEFT, padx=(0, 8))
         self.conn_text = ttk.Label(conn, text="●  实时监控已连接", style="Connected.TLabel")
         self.conn_text.pack(side=LEFT)
 
-        clock = ttk.Frame(top, style="Pill.TFrame", padding=(11, 6))
+        clock = ttk.Frame(top, style="Inset.TFrame", padding=(10, 5))
         clock.pack(side=LEFT, padx=(0, 8))
         self.clock_var = StringVar(value="--:--:--")
-        ttk.Label(clock, text="北京时间 ", style="CardMuted.TLabel").pack(side=LEFT, padx=(0, 6))
+        ttk.Label(clock, text="北京时间 ", style="ClockKey.TLabel").pack(side=LEFT, padx=(0, 4))
         ttk.Label(clock, textvariable=self.clock_var,
                   style="Clock.TLabel", width=8).pack(side=LEFT)
 
-        self.header_theme_buttons = ttk.Frame(top, style="Pill.TFrame", padding=4)
+        self.header_theme_buttons = ttk.Frame(top, style="Pill.TFrame", padding=3)
         self.header_theme_buttons.pack(side=LEFT)
         self.header_theme_widgets = {}
         for value, label in THEME_CHOICES:
@@ -286,56 +289,81 @@ class MainWindow(Tk):
         self.update_banner.bind("<Return>", activate_banner)
 
     def _build_taskbar(self):
-        inner = ttk.Frame(self, style="Glass.TFrame", padding=(12, 8))
-        inner.pack(fill=X, padx=18, pady=(0, 10))
-        ttk.Label(inner, text="多开任务", style="Teal.TLabel").pack(
-            side=LEFT, padx=(0, 8))
-        self.task_buttons = ttk.Frame(inner, style="Card.TFrame")
-        self.task_buttons.pack(side=LEFT)
-        self.btn_task_add = ttk.Button(inner, text="+ 新建任务",
-                                        style="SmPrimary.TButton",
-                                        command=self._new_task)
-        self.btn_task_add.pack(side=LEFT, padx=(10, 4))
-        self.btn_task_close = ttk.Button(inner, text="关闭当前",
+        """在三栏工作台左侧构建垂直多开任务矩阵轨（最多 8 个独立任务）。"""
+        rail = self.task_rail
+        head = ttk.Frame(rail, style="RailFill.TFrame", padding=(10, 10, 10, 6))
+        head.pack(fill=X)
+        ttk.Label(head, text="多开任务", style="Teal.TLabel").pack(side=LEFT)
+        self.task_count_label = ttk.Label(head, text="(1/%d)" % MAX_TASKS,
+                                          style="RailHint.TLabel")
+        self.task_count_label.pack(side=LEFT, padx=(4, 0))
+        self.btn_task_refresh = ttk.Button(
+            head, text="↻ 刷新状态", style="Sm.TButton",
+            command=self._refresh_all)
+        self.btn_task_refresh.pack(side=RIGHT)
+
+        tk.Frame(rail, height=1, background=PALETTE["border"]).pack(fill=X, padx=8)
+
+        self.task_buttons = ttk.Frame(rail, style="RailFill.TFrame", padding=(8, 8))
+        self.task_buttons.pack(fill=BOTH, expand=True)
+
+        foot = ttk.Frame(rail, style="RailFill.TFrame", padding=(8, 6, 8, 10))
+        foot.pack(fill=X, side="bottom")
+        self.task_hint = ttk.Label(foot, text="", style="RailHint.TLabel",
+                                   wraplength=186, justify=LEFT)
+        self.task_hint.pack(anchor="w", pady=(0, 8))
+        self.btn_task_add = ttk.Button(foot, text="+ 新建任务",
+                                       style="RailAdd.TButton",
+                                       command=self._new_task)
+        self.btn_task_add.pack(fill=X, pady=(0, 6))
+        act_row = ttk.Frame(foot, style="RailFill.TFrame")
+        act_row.pack(fill=X)
+        act_row.columnconfigure(0, weight=1, uniform="rail-act")
+        act_row.columnconfigure(1, weight=1, uniform="rail-act")
+        ttk.Button(act_row, text="重命名", style="Sm.TButton",
+                   command=self._rename_task).grid(row=0, column=0, sticky="ew", padx=(0, 3))
+        self.btn_task_close = ttk.Button(act_row, text="关闭当前",
                                          style="Sm.TButton",
                                          command=self._close_task)
-        self.btn_task_close.pack(side=LEFT, padx=4)
-        self.btn_task_refresh = ttk.Button(
-            inner, text="↻ 刷新状态", style="Sm.TButton",
-            command=self._refresh_all)
-        self.btn_task_refresh.pack(side=LEFT, padx=4)
-        self.task_hint = ttk.Label(inner, text="", style="CardHint.TLabel")
-        self.task_hint.pack(side=RIGHT)
+        self.btn_task_close.grid(row=0, column=1, sticky="ew", padx=(3, 0))
 
     def _build_cards(self):
         cards = ttk.Frame(self)
-        cards.pack(fill=X, padx=18, pady=(0, 10))
+        cards.pack(fill=X, padx=14, pady=(0, 8))
         self.cards = {}
-        specs = [("state", "运行状态", "空闲", "尚未启动脚本", "aurora_emerald"),
-                 ("count", "距开放 / 倒计时", "--", "开放时间未知", "amber"),
-                 ("attempt", "提交尝试", "0", "待提交字段 0 项", "aurora_cyan"),
-                 ("offset", "服务器时钟偏差", "--", "进程未启动", "aurora_purple"),
-                 ("last", "最新反馈", "--", "自动应答 0 次", "blue")]
-        for i, (key, label, value, note, accent) in enumerate(specs):
-            c = StatusCard(cards, label, note, accent_key=accent)
+        specs = [
+            ("state", "运行状态", "空闲", "尚未启动脚本", "control_border", "STATE", False),
+            ("count", "距开放 / 倒计时", "--", "开放时间未知", "action", "T-MINUS", True),
+            ("attempt", "提交尝试", "0", "待提交字段 0 项", "control_border", "TRIES", False),
+            ("offset", "服务器时钟偏差", "--", "进程未启动", "control_border", "OFFSET", False),
+            ("last", "最新反馈", "--", "自动应答 0 次", "control_border", "SIGNAL", False),
+        ]
+        for i, (key, label, value, note, accent, tag, is_hero) in enumerate(specs):
+            c = StatusCard(cards, label, note, accent_key=accent,
+                           tag=tag, is_hero=is_hero)
             c.value.configure(text=value)
             c.grid(row=0, column=i, sticky="nsew",
-                   padx=(0 if i == 0 else 6, 0 if i == len(specs) - 1 else 6))
+                   padx=(0 if i == 0 else 5, 0 if i == len(specs) - 1 else 5))
             cards.columnconfigure(i, weight=1, uniform="status")
             self.cards[key] = c
 
     def _build_main(self):
         main = ttk.Frame(self)
-        main.pack(fill=BOTH, expand=True, padx=18, pady=(0, 8))
+        main.pack(fill=BOTH, expand=True, padx=14, pady=(0, 6))
+        self.task_rail = ttk.Frame(main, style="Rail.TFrame", width=210)
+        self.task_rail.pack(side=LEFT, fill=Y, padx=(0, 8))
+        self.task_rail.pack_propagate(False)
+        self._build_taskbar()
+
         self.main_pane = tk.PanedWindow(
-            main, orient=tk.HORIZONTAL, borderwidth=0, sashwidth=8,
+            main, orient=tk.HORIZONTAL, borderwidth=0, sashwidth=6,
             sashrelief="flat", opaqueresize=False, background=PALETTE["border"])
-        self.main_pane.pack(fill=BOTH, expand=True)
+        self.main_pane.pack(side=LEFT, fill=BOTH, expand=True)
         self._left_wrap_labels = []
         self.left_scroll = ScrollableFrame(
             self.main_pane, on_width_change=self._on_left_width_changed)
         self.term_frame = ttk.Frame(self.main_pane)
-        self.main_pane.add(self.left_scroll, width=430, minsize=360,
+        self.main_pane.add(self.left_scroll, width=450, minsize=360,
                            stretch="never")
         self.main_pane.add(self.term_frame, minsize=390, stretch="always")
         self._build_left_nav()
@@ -346,34 +374,39 @@ class MainWindow(Tk):
         self.left_scroll.bind_wheel_tree()
 
     def _build_left_nav(self):
-        """左栏顶部快捷锚点条：长表单下可一键定位运行配置、信息档案、字段与底部保存。"""
+        """中栏顶部 4 格快速定位锚点条：长表单一键跳转不迷路。"""
         bar = tk.Frame(self.left_scroll.body, bg=PALETTE["surface"],
                        highlightbackground=PALETTE["border"],
-                       highlightthickness=1, padx=8, pady=6)
+                       highlightthickness=1, padx=6, pady=5)
         bar.pack(fill=X, pady=(0, 10))
         self._left_nav_bar = bar
-        ttk.Label(bar, text="快速定位", style="InsetKey.TLabel").pack(
-            side=LEFT, padx=(0, 8))
-        for label, target_fn in (
+        for col, (label, target_fn) in enumerate((
                 ("运行配置", lambda: self.left_scroll.scroll_to_top()),
                 ("信息档案", lambda: self.left_scroll.scroll_to_widget(
                     getattr(self, "_profile_section", None))),
                 ("填写字段", lambda: self.left_scroll.scroll_to_widget(
                     getattr(self, "fields_box", None))),
-                ("底部保存", lambda: self.left_scroll.scroll_to_bottom())):
+                ("底部保存", lambda: self.left_scroll.scroll_to_bottom()))):
+            bar.columnconfigure(col, weight=1, uniform="nav-pill")
             ttk.Button(bar, text=label, style="NavPill.TButton",
-                       command=target_fn).pack(side=LEFT, padx=2)
+                       command=target_fn).grid(row=0, column=col, sticky="ew", padx=2)
 
     def _build_dock(self):
         self.dock = LiquidDock(self, [
-            ("◫", "预览提交", PALETTE["aurora_cyan"], self._preview),
-            ("＋", "新建任务", PALETTE["aurora_emerald"], self._new_task),
-            ("✓", "保存信息", PALETTE["teal"], lambda: self._save_config(False)),
-            ("⌂", "数据目录", PALETTE["aurora_purple"], self._open_data_dir),
-            ("↻", "检查更新", PALETTE["blue"], self._show_update),
-            ("⚙", "设置", PALETTE["muted"], self._show_settings),
+            ("◈", "预览提交数据", "teal_text", self._preview),
+            ("＋", "新建任务", "green", self._new_task),
+            ("✓", "保存信息", "teal_text", lambda: self._save_config(False)),
+            ("⌂", "打开数据目录", "muted", self._open_data_dir),
+            ("↑", "检查更新", "blue", self._show_update),
+            ("⚙", "设置与关于", "muted", self._show_settings),
         ])
-        self.dock.pack(fill=X, padx=18, pady=(0, 10))
+        self.dock.pack(fill=X, side="bottom")
+
+    def _sync_dock_status(self):
+        dock = self.__dict__.get("dock")
+        if dock is not None:
+            mask_on = bool(self.mask_var.get()) if hasattr(self, "mask_var") else False
+            dock.set_status("日志脱敏：%s · 本地原子存储保护" % ("开启" if mask_on else "关闭"))
 
     def _on_left_width_changed(self, width):
         wrap = max(240, int(width) - 42)
@@ -406,7 +439,7 @@ class MainWindow(Tk):
         row = ttk.Frame(body, style="Card.TFrame")
         row.pack(fill=X, pady=(4, 0))
         self.link_var = StringVar()
-        self.link_entry = ttk.Entry(row, textvariable=self.link_var)
+        self.link_entry = ttk.Entry(row, textvariable=self.link_var, style="Mono.TEntry")
         self.link_entry.pack(side=LEFT, fill=X, expand=True)
         ttk.Button(row, text="读取表单",
                    command=lambda: self._load_form(False)).pack(side=LEFT, padx=(6, 0))
@@ -454,7 +487,8 @@ class MainWindow(Tk):
         self.time_mode_cb.bind("<<ComboboxSelected>>", self._on_time_mode)
         self.time_mode_cb.pack(fill=X)
         self.manual_time_var = StringVar()
-        ttk.Entry(body, textvariable=self.manual_time_var).pack(fill=X, pady=(6, 0))
+        ttk.Entry(body, textvariable=self.manual_time_var, style="Mono.TEntry").pack(
+            fill=X, pady=(6, 0))
         ttk.Label(body, text="手动时间：2026-11-20 20:00:00（北京时间）",
                   style="CardHint.TLabel").pack(anchor="w")
         self._set_time_mode("1")
@@ -469,11 +503,15 @@ class MainWindow(Tk):
         for i, (label, var) in enumerate([("提前量(秒)", self.lead_var),
                                           ("间隔(秒)", self.interval_var),
                                           ("时长(秒)", self.timeout_var)]):
-            cell = ttk.Frame(grid3, style="Card.TFrame")
-            cell.grid(row=0, column=i, sticky="ew", padx=(0, 6))
-            grid3.columnconfigure(i, weight=1)
-            ttk.Entry(cell, textvariable=var).pack(fill=X)
-            ttk.Label(cell, text=label, style="CardHint.TLabel").pack(anchor="w")
+            cell = tk.Frame(grid3, bg=PALETTE["input"],
+                            highlightbackground=PALETTE["border"],
+                            highlightthickness=1, padx=6, pady=5)
+            cell.grid(row=0, column=i, sticky="ew",
+                      padx=(0 if i == 0 else 4, 0 if i == 2 else 4))
+            grid3.columnconfigure(i, weight=1, uniform="rush-param")
+            ttk.Label(cell, text=label, style="InsetKey.TLabel").pack(anchor="w")
+            ttk.Entry(cell, textvariable=var, style="Param.TEntry").pack(
+                fill=X, pady=(3, 0))
         self._register_wrap_label(ttk.Label(
             body, text="提前量为正数＝开放前开始冲；默认 -6 表示开放后 6 秒起跑"
             "（原脚本默认值）。", style="CardHint.TLabel",
@@ -481,16 +519,19 @@ class MainWindow(Tk):
 
         btns = ttk.Frame(body, style="Card.TFrame")
         btns.pack(fill=X)
+        btns.columnconfigure(0, weight=15)
+        btns.columnconfigure(1, weight=10)
+        btns.columnconfigure(2, weight=8)
         self.btn_start = ttk.Button(btns, text="启动脚本",
                                     style="Primary.TButton",
                                     command=lambda: self._start(False))
-        self.btn_start.pack(side=LEFT)
+        self.btn_start.grid(row=0, column=0, sticky="ew", padx=(0, 6))
         self.btn_dry = ttk.Button(btns, text="演练自检",
                                   command=lambda: self._start(True))
-        self.btn_dry.pack(side=LEFT, padx=6)
+        self.btn_dry.grid(row=0, column=1, sticky="ew", padx=(0, 6))
         self.btn_stop = ttk.Button(btns, text="停止", style="Danger.TButton",
                                    command=self._stop, state="disabled")
-        self.btn_stop.pack(side=LEFT)
+        self.btn_stop.grid(row=0, column=2, sticky="ew")
 
     def _on_time_mode(self, _event=None):
         idx = self.time_mode_cb.current()
@@ -598,24 +639,29 @@ class MainWindow(Tk):
         self.log_view = LogView(outer)
         self.log_view.frame.pack(fill=BOTH, expand=True, pady=(5, 0))
 
-        send_bar = ttk.Frame(outer, style="CardHead.TFrame", padding=(10, 8))
+        send_bar = ttk.Frame(outer, style="CardHead.TFrame", padding=(10, 7))
         send_bar.pack(fill=X)
         self.stdin_var = StringVar()
-        entry = ttk.Entry(send_bar, textvariable=self.stdin_var)
+        entry = ttk.Entry(send_bar, textvariable=self.stdin_var, style="Mono.TEntry")
         entry.pack(side=LEFT, fill=X, expand=True)
         entry.bind("<Return>", lambda _e: self._send_entry())
         ttk.Button(send_bar, text="发送", style="Primary.TButton",
-                   command=self._send_entry).pack(side=LEFT, padx=6)
+                   command=self._send_entry).pack(side=LEFT, padx=(8, 0))
+
+        keycap_bar = ttk.Frame(outer, style="Card.TFrame", padding=(10, 6))
+        keycap_bar.pack(fill=X)
+        ttk.Label(keycap_bar, text="快捷应答：", style="CardMuted.TLabel").pack(
+            side=LEFT, padx=(0, 6))
         for label, value in [("回车", ""), ("1", "1"), ("2", "2"), ("3", "3"),
                              ("m", "m"), ("q", "q")]:
-            ttk.Button(send_bar, text=label, style="Sm.TButton",
+            ttk.Button(keycap_bar, text=label, style="Keycap.TButton",
                        command=lambda v=value: self._send_quick(v)) \
-                .pack(side=LEFT, padx=2)
+                .pack(side=LEFT, padx=3)
         self.stdin_hint = tk.Label(
             outer, bg=PALETTE["glass"], fg=PALETTE["dim"],
             font=(font_family(), 9), anchor="w", justify=LEFT,
             text="向脚本终端发送一行（回车发送）；自动应答关闭时在此手动回复。")
-        self.stdin_hint.pack(fill=X, padx=12, pady=(0, 8))
+        self.stdin_hint.pack(fill=X, padx=10, pady=(0, 6))
 
     # -------------------- 浮层：toast / 预览 / 设置 --------------------
     def _build_toast(self):
@@ -867,10 +913,10 @@ class MainWindow(Tk):
 
     def _toast(self, text, kind="info"):
         color = {"ok": PALETTE["green"], "err": PALETTE["red"],
-                 "warn": PALETTE["amber"]}.get(kind, PALETTE["teal"])
+                 "warn": PALETTE["amber"]}.get(kind, PALETTE["action"])
         self.toast_accent.configure(bg=color)
         self.toast_label.configure(text=text)
-        self.toast_win.place(relx=1.0, rely=1.0, anchor="se", x=-22, y=-22)
+        self.toast_win.place(relx=1.0, rely=1.0, anchor="se", x=-22, y=-48)
         self.toast_win.tkraise()
         if self._toast_after:
             try:
@@ -888,32 +934,49 @@ class MainWindow(Tk):
                 child.destroy()
             self._task_buttons_map = {}
             for t in tasks:
-                w = ttk.Frame(self.task_buttons, style="Card.TFrame")
-                w.pack(side=LEFT, padx=3)
+                card = tk.Frame(self.task_buttons, bg=PALETTE["surface"],
+                                highlightbackground=PALETTE["border"],
+                                highlightthickness=1)
+                card.pack(fill=X, pady=(0, 6))
+                strip = tk.Frame(card, width=3, bg=PALETTE["border"])
+                strip.pack(side=LEFT, fill=Y)
+                inner = tk.Frame(card, bg=PALETTE["surface"], padx=6, pady=5)
+                inner.pack(side=LEFT, fill=BOTH, expand=True)
+                top_row = tk.Frame(inner, bg=PALETTE["surface"])
+                top_row.pack(fill=X)
                 main = ttk.Button(
-                    w, command=lambda tid=t["id"]: self._switch_task(tid))
-                main.pack(side=LEFT)
-                state = ttk.Label(w, text="", style="CardHint.TLabel")
-                state.pack(side=LEFT, padx=(4, 2))
+                    top_row, command=lambda tid=t["id"]: self._switch_task(tid))
+                main.pack(side=LEFT, fill=X, expand=True)
                 rf = ttk.Button(
-                    w, text="↻", style="Refresh.TButton",
+                    top_row, text="↻", style="Refresh.TButton",
                     command=lambda tid=t["id"]: self._refresh_task(tid, True))
-                rf.pack(side=LEFT)
-                self._task_buttons_map[t["id"]] = (w, main, state, rf)
+                rf.pack(side=RIGHT, padx=(4, 0))
+                state = tk.Label(inner, text="", bg=PALETTE["surface"],
+                                 fg=PALETTE["dim"], font=(font_family(), 8),
+                                 anchor="w")
+                state.pack(fill=X, pady=(3, 0))
+                self._task_buttons_map[t["id"]] = (card, main, state, rf, strip)
             self._tab_sig = sig
         for t in tasks:
             item = self._task_buttons_map.get(t["id"])
             if item is None:
                 continue
-            _w, main, state, _rf = item
+            card, main, state, _rf, strip = item
             active = t["id"] == self.active_task
             try:
                 main.configure(text=t["name"], style="TabActive.TButton"
-                              if active else "Tab.TButton")
-                state.configure(
-                    text=("运行 PID %s" % t.get("pid")) if t["running"]
-                    else (t.get("phase") or t.get("state") or "空闲"),
-                    foreground=PALETTE["green"] if t["running"] else PALETTE["dim"])
+                               if active else "Tab.TButton")
+                strip.configure(bg=PALETTE["action"] if active else PALETTE["border"])
+                card.configure(highlightbackground=PALETTE["action"] if active
+                               else PALETTE["border"])
+                if t["running"]:
+                    st_text = "运行 PID %s" % t.get("pid")
+                    st_color = (PALETTE["amber"] if t.get("state") == "rushing"
+                                else PALETTE["green"])
+                else:
+                    st_text = t.get("phase") or t.get("state") or "空闲"
+                    st_color = PALETTE["dim"]
+                state.configure(text=st_text, fg=st_color)
             except tk.TclError:
                 pass
         try:
@@ -921,11 +984,12 @@ class MainWindow(Tk):
                                         else "normal")
             self.btn_task_close.configure(state="disabled" if len(tasks) <= 1
                                           else "normal")
+            if hasattr(self, "task_count_label"):
+                self.task_count_label.configure(text="(%d/%d)" % (len(tasks), MAX_TASKS))
         except tk.TclError:
             pass
         self.task_hint.configure(
-            text="已开 %d/%d 个任务 · 每个任务独立进程、独立报名信息与抢票时间，"
-                 "可同时运行；要分别设时间请勿勾选 --quick。" %
+            text="已开 %d/%d 个任务 · 独立进程与报名信息，可同时运行。" %
             (len(tasks), MAX_TASKS))
         self._update_buttons()
 
@@ -1092,12 +1156,12 @@ class MainWindow(Tk):
         t = self.manager.get(self.active_task)
         s = t.stats
         color_map = {"success": PALETTE["green"], "failed": PALETTE["red"],
-                     "waiting": PALETTE["amber"], "rushing": PALETTE["blue"]}
+                     "waiting": PALETTE["green"], "rushing": PALETTE["teal_text"]}
         self.cards["state"].set(s["phase"] or "空闲",
                                 "PID %s · 运行 %.0fs" % (s.get("pid") or "—",
                                                        s.get("uptime") or 0)
                                 if t.running else "尚未启动脚本",
-                                color_map.get(s["state"], PALETTE["muted"]))
+                                color_map.get(s["state"], PALETTE["green"] if t.running else PALETTE["text"]))
         cd = s.get("countdown")
         if cd is None or cd == "":
             text = "--"
@@ -1109,15 +1173,15 @@ class MainWindow(Tk):
             text = (("%02d:" % h) if h else "") + "%02d:%02d" % (m, sec)
         self.cards["count"].set(text, ("开放 " + s["open_time"])
                                 if s.get("open_time") else "开放时间未知",
-                                PALETTE["amber"])
+                                PALETTE["teal_text"])
         self.cards["attempt"].set(s.get("attempt", 0),
                                   "待提交字段 %s 项" % s.get("submit_fields", 0),
-                                  PALETTE["blue"])
+                                  PALETTE["text"])
         off = s.get("offset")
         self.cards["offset"].set("--" if off is None else "%+.3fs" % float(off),
                                  "线程运行中" if t.running else
                                  ("退出码 %s" % t.exit_code if t.exit_code is not None
-                                  else "进程未启动"), PALETTE["teal"])
+                                  else "进程未启动"), PALETTE["text"])
         self.cards["last"].set(s.get("last") or "--",
                                "自动应答 %s 次" % s.get("replies", 0),
                                color_map.get(s["state"], PALETTE["muted"]))
@@ -1132,7 +1196,8 @@ class MainWindow(Tk):
         self.form_labels["open"].configure(text=f.get("open_time") or "--")
         self.form_labels["captcha"].configure(
             text=("启用（纯接口不可用）" if f.get("captcha") else "未启用（可直接提交）")
-            if f.get("ok") else "--")
+            if f.get("ok") else "--",
+            style="InsetOk.TLabel" if (f.get("ok") and not f.get("captcha")) else "Inset.TLabel")
         self.form_labels["fields"].configure(
             text=("%d 个（含联动字段）" % len(f.get("fields") or []))
             if f.get("ok") else "--")
@@ -1227,12 +1292,41 @@ class MainWindow(Tk):
                       style="CardHint.TLabel").grid(row=0, column=0, sticky="w")
             self.left_scroll.bind_wheel_tree()
             return
-        wrap_width = max(240, (self.left_scroll._canvas_width or 420) - 46)
+        wrap_width = max(240, (self.left_scroll._canvas_width or 440) - 46)
+        rules = self.form.get("rules") or {}
+        trigger_apis = set()
+        for rule in rules.values():
+            cg = (rule or {}).get("conditionGroup") or {}
+            for grp in (cg.get("conditionGroups") or []):
+                for cond in (grp.get("conditions") or []):
+                    if cond.get("trigger"):
+                        trigger_apis.add(cond["trigger"])
         for i, f in enumerate(self.field_defs):
-            row = ttk.Frame(self.fields_box, style="Card.TFrame", padding=(6, 5))
-            row.grid(row=i, column=0, sticky="ew", pady=2)
-            ttk.Label(row, text=f["label"] + ("  *" if f["required"] else ""),
-                      style="Card.TLabel").grid(row=0, column=0, sticky="w")
+            is_conditional = f["api"] in rules
+            if is_conditional:
+                row = tk.Frame(self.fields_box, bg=PALETTE["warnbox"],
+                               highlightbackground=PALETTE["action"],
+                               highlightthickness=1, padx=8, pady=6)
+                lbl_bg = PALETTE["warnbox"]
+            else:
+                row = ttk.Frame(self.fields_box, style="Card.TFrame", padding=(6, 5))
+                lbl_bg = PALETTE["glass"]
+            row.grid(row=i, column=0, sticky="ew", pady=3)
+            head_row = tk.Frame(row, bg=lbl_bg)
+            head_row.grid(row=0, column=0, sticky="ew")
+            tk.Label(head_row, text=f["label"], bg=lbl_bg,
+                     fg=PALETTE["text"], font=(font_family(), 10)).pack(side=LEFT)
+            if f["required"]:
+                tk.Label(head_row, text=" *", bg=lbl_bg, fg=PALETTE["teal_text"],
+                         font=(font_family(), 10, "bold")).pack(side=LEFT)
+            if is_conditional:
+                tag_txt, tag_fg = "联动显隐", PALETTE["teal_text"]
+            elif f["api"] in trigger_apis:
+                tag_txt, tag_fg = "联动源", PALETTE["green"]
+            else:
+                tag_txt, tag_fg = f["api"], PALETTE["dim"]
+            tk.Label(head_row, text=tag_txt, bg=lbl_bg, fg=tag_fg,
+                     font=("TkFixedFont", 8)).pack(side=RIGHT)
             choices = f.get("choices") or []
             var = StringVar()
             if choices and not f["multi"]:
@@ -1251,12 +1345,14 @@ class MainWindow(Tk):
             else:
                 w = ttk.Entry(row, textvariable=var)
                 w.bind("<KeyRelease>", lambda _e: self._refresh_visibility())
-            w.grid(row=1, column=0, sticky="ew", pady=(3, 0))
+            w.grid(row=1, column=0, sticky="ew", pady=(4, 0))
             row.columnconfigure(0, weight=1)
             if choices:
-                hint = ttk.Label(row, text="可选项：" + " / ".join(n for _v, n in choices),
-                                 style="CardHint.TLabel", wraplength=wrap_width)
-                hint.grid(row=2, column=0, sticky="w", pady=(2, 0))
+                hint = tk.Label(row, text="可选项：" + " / ".join(n for _v, n in choices),
+                                bg=lbl_bg, fg=PALETTE["dim"],
+                                font=(font_family(), 9), wraplength=wrap_width,
+                                justify=LEFT, anchor="w")
+                hint.grid(row=2, column=0, sticky="w", pady=(3, 0))
                 self._register_wrap_label(hint)
             self.field_widgets[f["api"]] = {"widget": w, "field": f, "var": var}
             self.field_rows[f["api"]] = row
@@ -1790,6 +1886,7 @@ class MainWindow(Tk):
         s = self.manager.settings.load()
         s["mask_logs"] = self.mask_var.get()
         self.manager.settings.save(s)
+        self._sync_dock_status()
         self._replay_logs()
         self._toast("日志脱敏显示已" + ("开启" if self.mask_var.get() else "关闭") +
                     "（仅影响显示，不影响提交数据）")

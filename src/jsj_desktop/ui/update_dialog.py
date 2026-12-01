@@ -58,7 +58,7 @@ class UpdateDialog(tk.Toplevel):
     def retheme(self):
         """刷新更新说明文本的直接 tkinter 颜色，控件顺序保持不变。"""
         self.configure(bg=PALETTE["bg"])
-        self.notes.configure(bg=PALETTE["surface2"],
+        self.notes.configure(bg=PALETTE["input"],
                              fg=PALETTE["text"],
                              insertbackground=PALETTE["text"])
 
@@ -107,10 +107,10 @@ class UpdateDialog(tk.Toplevel):
         note_box.pack(fill=BOTH, expand=True, padx=16, pady=(0, 8))
         self.notes = tk.Text(note_box, height=8, wrap="word",
                              state="disabled",
-                             bg=PALETTE["surface2"], fg=PALETTE["text"],
+                             bg=PALETTE["input"], fg=PALETTE["text"],
                              insertbackground=PALETTE["text"],
                              font=(font_family(), 10), relief="flat",
-                             padx=8, pady=6)
+                             padx=10, pady=8)
         sb = ttk.Scrollbar(note_box, command=self.notes.yview)
         self.notes.configure(yscrollcommand=sb.set)
         sb.pack(side=RIGHT, fill=Y)

@@ -82,7 +82,7 @@ class MacOsDistributionTest(unittest.TestCase):
             self.assertTrue(path.exists(), "缺少图标资源：%s" % name)
             self.assertGreater(path.stat().st_size, 0)
         source = (icons / "app.svg").read_text(encoding="utf-8")
-        for marker in ("linearGradient", "stroke=\"#ffffff\"", "circle"):
+        for marker in ("linearGradient", "stroke=\"#f3f5f8\"", "circle"):
             self.assertIn(marker, source)
         self.assertIn('"packaging" / "icons" / "app.icns"', BUILD_PY)
         self.assertIn('"packaging" / "icons" / "app.ico"', BUILD_PY)
