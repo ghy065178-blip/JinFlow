@@ -565,6 +565,46 @@ class InstallerTest(unittest.TestCase):
             self.assertEqual(context["mode"], "macos-app")
             self.assertEqual(context["app_bundle"], str(bundle.resolve()))
 
+    def test_macos_translocated_download_bundle_overwrites_original_app(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            downloads = Path(tmp) / "Downloads"
+            original = downloads / "JinFlow.app"
+            (original / "Contents/MacOS").mkdir(parents=True)
+            translocated = (Path(tmp) / "AppTranslocation" / "UUID" / "d" /
+                            "JinFlow.app" / "Contents/MacOS/JinshujuDesktop")
+            with patch.object(sys, "executable", str(translocated)), \
+                    patch.object(sys, "platform", "darwin"), \
+                    patch.object(sys, "frozen", True, create=True), \
+                    patch.object(installer, "_resolve_macos_translocated_app",
+                                 return_value=original), \
+                    patch.dict(os.environ, {"JSJ_DATA_DIR": str(Path(tmp) / "data")}):
+                ctx = installer.install_context()
+                plan = installer.plan_install(ctx, self._package(tmp), "2.2.0")
+            self.assertEqual(ctx["mode"], "macos-app")
+            self.assertEqual(plan["mode"], "macos-app")
+            self.assertEqual(Path(plan["target_path"]), original)
+            # 备份应存放在 updates/backups 下，不在 Downloads 目录旁制造残留
+            self.assertIn("updates/backups", plan["backup_path"].replace("\\", "/"))
+
+    def test_windows_custom_extracted_folder_updates_in_place(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            extracted = Path(tmp) / "JinFlow-windows-x86_64"
+            (extracted / "_internal").mkdir(parents=True)
+            exe = extracted / "JinshujuDesktop.exe"
+            exe.write_bytes(b"exe")
+            with patch.object(sys, "executable", str(exe)), \
+                    patch.object(sys, "platform", "win32"), \
+                    patch.object(sys, "frozen", True, create=True), \
+                    patch.dict(os.environ, {"JSJ_DATA_DIR": str(Path(tmp) / "data")}):
+                ctx = installer.install_context()
+                plan = installer.plan_install(
+                    ctx,
+                    {"payload_dir": str(extracted), "launch_path": str(exe)},
+                    "2.2.0")
+            self.assertEqual(ctx["mode"], "windows-dir")
+            self.assertEqual(plan["mode"], "windows-dir")
+            self.assertEqual(Path(plan["target_path"]).resolve(), extracted.resolve())
+
     def test_apply_install_macos_replaces_and_backs_up(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp) / "Applications"

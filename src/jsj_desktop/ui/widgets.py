@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""通用界面组件：可滚动容器、Chrono Carbon 时计状态卡、交通灯栏、嵌入式快捷工具栏、彩色日志视图。"""
+"""通用界面组件：可滚动容器、Chrono Carbon 时计状态卡、嵌入式快捷工具栏、彩色日志视图。"""
 import re
 import time
 import tkinter as tk
@@ -278,64 +278,6 @@ class SpecularBar(tk.Canvas):
                                       fill=color, outline="")
         except tk.TclError:
             pass
-
-
-class TrafficLights(tk.Canvas):
-    """macOS 标准红/黄/绿窗口控制指示按钮（支持 Hover 高亮与窗口操作）。"""
-
-    def __init__(self, parent, on_close=None, on_minimize=None, on_zoom=None,
-                 bg_key="ambient", **kwargs):
-        self._bg_key = bg_key
-        self._callbacks = (on_close, on_minimize, on_zoom)
-        self._hovered = False
-        super().__init__(parent, width=58, height=20, highlightthickness=0,
-                         borderwidth=0, cursor="hand2",
-                         background=PALETTE.get(bg_key, PALETTE["ambient"]),
-                         **kwargs)
-        self._retheme_canvas = self._draw
-        self.bind("<Enter>", self._on_enter)
-        self.bind("<Leave>", self._on_leave)
-        self.bind("<Button-1>", self._on_click)
-        self._draw(PALETTE)
-
-    def _draw(self, palette=None):
-        p = palette or PALETTE
-        try:
-            self.configure(background=p.get(self._bg_key, p["ambient"]))
-            self.delete("all")
-            specs = (
-                (9, "#FF5F56", "#E0443E", "×"),
-                (28, "#FFBD2E", "#DEA123", "−"),
-                (47, "#27C93F", "#1AAB29", "+"),
-            )
-            for cx, fill, edge, glyph in specs:
-                r = 6
-                self.create_oval(cx - r, 10 - r, cx + r, 10 + r,
-                                 fill=fill, outline=edge, width=1)
-                if self._hovered:
-                    self.create_text(cx, 10, text=glyph, fill="#220808",
-                                     font=(font_family(), 8, "bold"))
-        except tk.TclError:
-            pass
-
-    def _on_enter(self, _event):
-        self._hovered = True
-        self._draw(PALETTE)
-
-    def _on_leave(self, _event):
-        self._hovered = False
-        self._draw(PALETTE)
-
-    def _on_click(self, event):
-        if event.x < 19:
-            idx = 0
-        elif event.x < 38:
-            idx = 1
-        else:
-            idx = 2
-        cb = self._callbacks[idx]
-        if callable(cb):
-            cb()
 
 
 class StatusCard(ttk.Frame):

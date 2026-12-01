@@ -124,7 +124,8 @@ class ThemeTest(unittest.TestCase):
                         self.assertIn("主题测试", window.log_view.text())
                 self.assertIs(window.left_scroll.master, window.term_frame.master)
                 self.assertTrue(hasattr(window, "specular_bar"))
-                self.assertTrue(hasattr(window, "traffic_lights"))
+                self.assertFalse(hasattr(window, "traffic_lights"),
+                                 "窗口内不应重复绘制仿 Mac 关闭/缩放按钮")
                 self.assertTrue(hasattr(window, "dock"))
                 # 验证 Liquid Glass 卡片 Hover 态切换正常
                 card = window.cards["state"]

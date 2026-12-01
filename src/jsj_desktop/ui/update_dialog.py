@@ -294,13 +294,24 @@ class UpdateDialog(tk.Toplevel):
                 "还有 %d 个任务正在运行。请先点「停止」结束全部任务，再执行升级；"
                 "本次未做任何改动。" % len(running), parent=self)
             return
+        target_hint = ""
+        try:
+            from ..update import installer
+            ctx = installer.install_context()
+            dest = ctx.get("app_bundle") or ctx.get("install_root") or ""
+            if dest:
+                target_hint = "· 将直接原位覆盖当前程序：%s\n" % dest
+        except Exception:
+            pass
         ok = messagebox.askyesno(
             "确认升级",
             "即将下载并安装 v%s。\n\n"
-            "· 当前版本会先备份，失败自动恢复；\n"
+            "%s"
+            "· 原版本会先安全备份，若失败自动恢复；\n"
             "· 报名信息、档案与任务配置不会被修改；\n"
-            "· 安装完成后程序会自动退出并启动新版本。\n\n继续？"
-            % version_label(self.check.latest_version, self.check.latest_revision), parent=self)
+            "· 覆盖完成后当前旧程序会自动退出并启动新版本。\n\n继续？"
+            % (version_label(self.check.latest_version, self.check.latest_revision),
+               target_hint), parent=self)
         if not ok:
             return
         self.installing = True
@@ -332,8 +343,9 @@ class UpdateDialog(tk.Toplevel):
     def _on_done(self, result):
         self.progress_var.set(result["message"])
         self.parent._show_update_banner(None)
-        if result.get("pending"):
-            self.state_var.set("正在安装…")
+        if result.get("pending") or result.get("launched"):
+            self.bar["value"] = 100
+            self.state_var.set("正在重启新版本…" if result.get("launched") else "正在安装…")
             self.update_idletasks()
             self.installing = False
             self.parent.close()

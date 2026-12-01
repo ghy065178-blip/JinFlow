@@ -33,7 +33,7 @@ from ..tasks.manager import TaskManager
 from .theme import (PALETTE, apply as apply_theme, detect_system_mode,
                     font_family, normalize_mode, refresh_tree)
 from .widgets import (LiquidDock, LogView, ScrollableFrame, SpecularBar,
-                      StatusCard, TrafficLights)
+                      StatusCard)
 
 TIME_MODE_TEXTS = ["使用表单返回的开放时间",
                    "手动指定另一个时间",
@@ -106,8 +106,7 @@ class MainWindow(Tk):
         self._init_task(replay=True)
         if self.update_var.get():
             self._startup_update_after = self.after_idle(self._auto_check_update)
-        if sys.platform == "win32":
-            self._report_update_result()
+        self._report_update_result()
 
     # ==================== 通用小组件 ====================
     def _panel(self, parent, title, tag="", fast_scroll=False):
@@ -225,24 +224,33 @@ class MainWindow(Tk):
             self.update_banner.invoke()
             return "break"
 
-        self.traffic_lights = TrafficLights(
-            top, on_close=self.close, on_minimize=self.iconify,
-            on_zoom=self._toggle_zoom_window, bg_key="ambient")
-        self.traffic_lights.pack(side=LEFT, padx=(0, 10))
-
-        tk.Frame(top, width=1, height=24, background=PALETTE["border"]).pack(
-            side=LEFT, padx=(0, 10))
-
         self._brand_icon = None
+        self._window_icon = None
+        self._brand_logo_name = None
         try:
             scaling = self.winfo_fpixels("1i") / (72 if sys.platform == "darwin" else 96)
-            size = min((48, 72, 96), key=lambda pixels: abs(pixels - 48 * scaling))
+            size = min((48, 72, 96), key=lambda pixels: abs(pixels - 36 * max(scaling, 1.0)))
             header_icon = data_paths.resource_path("packaging/icons/app-%d.png" % size)
             self._brand_icon = tk.PhotoImage(master=self, file=header_icon)
             icon_path = data_paths.resource_path("packaging/icons/app.png")
-            self.iconphoto(True, tk.PhotoImage(master=self, file=icon_path), self._brand_icon)
-            ttk.Label(top, image=self._brand_icon, style="Header.TLabel").pack(
-                side=LEFT, padx=(0, 10))
+            self._window_icon = tk.PhotoImage(master=self, file=icon_path)
+            self.iconphoto(True, self._window_icon, self._brand_icon)
+            rendered_retina = False
+            if sys.platform == "darwin":
+                try:
+                    logo_name = "jsj_hd_logo_%d" % id(self)
+                    self.tk.call("::tk::mac::iconBitmap", logo_name, 36, 36,
+                                 "-imageFile", icon_path)
+                    self._brand_logo_name = logo_name
+                    tk.Label(top, bitmap=logo_name, background=PALETTE["ambient"],
+                             borderwidth=0, highlightthickness=0).pack(
+                        side=LEFT, padx=(0, 10))
+                    rendered_retina = True
+                except tk.TclError:
+                    pass
+            if not rendered_retina:
+                ttk.Label(top, image=self._brand_icon, style="Header.TLabel").pack(
+                    side=LEFT, padx=(0, 10))
         except (OSError, tk.TclError):
             ttk.Label(top, text="JF", style="Brand.TLabel").pack(
                 side=LEFT, padx=(0, 10))
@@ -1969,8 +1977,21 @@ class MainWindow(Tk):
         if failure:
             self._update_result_after = self.after_idle(
                 messagebox.showerror, "更新失败", "已重新启动原版本。安装日志：\n" + failure)
-        elif log:
+            return
+        if log:
             self._confirm_update_result(Path(log), time.monotonic() + 10)
+            return
+        try:
+            marker = Path(data_paths.data_dir()) / "updates" / "last_updated.json"
+            if marker.is_file():
+                payload = json.loads(marker.read_text(encoding="utf-8"))
+                marker.unlink(missing_ok=True)
+                if time.time() - float(payload.get("ts") or 0) < 120:
+                    self._update_result_after = self.after(
+                        250, self._toast,
+                        "更新成功，已原位覆盖并启动 v%s" % __version__, "ok")
+        except Exception:
+            pass
 
     def _confirm_update_result(self, log, deadline):
         self._update_result_after = None
@@ -2009,8 +2030,9 @@ class MainWindow(Tk):
         images = self.__dict__.get("_surface_images")
         if isinstance(images, dict):
             images.clear()
-        if "_brand_icon" in self.__dict__:
-            self._brand_icon = None
+        for img_attr in ("_brand_icon", "_window_icon"):
+            if img_attr in self.__dict__:
+                self.__dict__[img_attr] = None
         for attr in ("field_widgets", "field_rows", "_task_buttons_map",
                      "cards", "header_theme_widgets", "_left_wrap_labels"):
             box = self.__dict__.get(attr)
