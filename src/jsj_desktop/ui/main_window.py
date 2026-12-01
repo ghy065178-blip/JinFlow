@@ -2006,4 +2006,9 @@ class MainWindow(Tk):
                       self._startup_update_after):
             if timer is not None:
                 self.after_cancel(timer)
+        images = self.__dict__.get("_surface_images")
+        if isinstance(images, dict):
+            images.clear()
+        if "_brand_icon" in self.__dict__:
+            self._brand_icon = None
         super().destroy()

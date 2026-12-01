@@ -328,7 +328,8 @@ class ClientTest(unittest.TestCase):
             self.assertEqual(result.latest_version, "2.2.0")
             self.assertTrue(result.update_available)
             self.assertTrue(result.is_legacy)
-            self.assertTrue(result.can_update)
+            self.assertTrue(result.can_update,
+                            "%s: %s | %s" % (old, result.reason, result.channel_errors))
             self.assertEqual(result.asset["name"],
                              "JinFlow-macos-arm64.zip")
 
@@ -717,13 +718,22 @@ class EndToEndUpdateTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class LocalServer(ThreadingHTTPServer):
+            daemon_threads = True
+
+            def server_bind(self):
+                import socketserver
+                socketserver.TCPServer.server_bind(self)
+                self.server_name = "127.0.0.1"
+                self.server_port = self.server_address[1]
+
+        cls.server = LocalServer(("127.0.0.1", 0), Handler)
         cls.port = cls.server.server_address[1]
         cls.base = "http://127.0.0.1:%d/" % cls.port
+        cls._fill(cls.package, cls.digest)
         cls.thread = threading.Thread(target=cls.server.serve_forever,
                                       daemon=True)
         cls.thread.start()
-        cls._fill(cls.package, cls.digest)
 
     @classmethod
     def _fill(cls, package, digest, manifest=None):
@@ -759,7 +769,8 @@ class EndToEndUpdateTest(unittest.TestCase):
             self.assertTrue(result.ok, old)
             self.assertEqual(result.latest_version, "2.2.0")
             self.assertTrue(result.update_available)
-            self.assertTrue(result.can_update)
+            self.assertTrue(result.can_update,
+                            "%s: %s | %s" % (old, result.reason, result.channel_errors))
             self.assertEqual(result.asset["name"], self.asset)
 
     def test_full_upgrade_switches_to_130_without_touching_user_data(self):
