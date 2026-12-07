@@ -6,11 +6,17 @@ from .extractor import (
     extract_form_links,
     matches_keyword_filter,
 )
+from .native_clipboard import (
+    NativeClipboardMonitor,
+    prevent_background_throttling,
+)
 from .service import WatcherCoordinator
 
 __all__ = [
     "ClipboardTracker",
+    "NativeClipboardMonitor",
     "WatcherCoordinator",
     "extract_form_links",
     "matches_keyword_filter",
+    "prevent_background_throttling",
 ]

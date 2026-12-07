@@ -11,19 +11,26 @@ from datetime import datetime, timezone
 from .constants import MUTATION, RETRY_KEYWORDS
 
 
-def calibrate_clock(endpoint, samples=6, log=None):
+def calibrate_clock(endpoint, samples=6, log=None, stop_event=None):
     """通过多次请求用 Date 头估算本地时钟与服务器的偏移（秒）。
 
     返回 offset = 服务器时间 - 本地时间（正数表示本地钟慢）。
     注意：与原脚本一致，校时请求体只有 query 字段，不带 variables。
+    传入 stop_event 时支持随时中断退出。
     """
     log = log or (lambda _text: None)
     offsets = []
     for _ in range(samples):
+        if (stop_event is not None and stop_event.is_set()) \
+                or getattr(endpoint, "_aborted", False):
+            return 0.0
         t0 = time.time()
         status, _, date_str = endpoint.post_json(
             {"query": "{ __typename }"}, timeout=10)
         t1 = time.time()
+        if (stop_event is not None and stop_event.is_set()) \
+                or getattr(endpoint, "_aborted", False):
+            return 0.0
         if not date_str:
             continue
         try:
@@ -34,7 +41,11 @@ def calibrate_clock(endpoint, samples=6, log=None):
         rtt = t1 - t0
         local_mid = t0 + rtt / 2
         offsets.append(srv.timestamp() - local_mid)
-        time.sleep(0.15)
+        if stop_event is not None:
+            if stop_event.wait(0.15):
+                return 0.0
+        else:
+            time.sleep(0.15)
     if not offsets:
         log("⚠ 无法获取服务器时间，使用本地时钟（请确认本机时间准确）。")
         return 0.0

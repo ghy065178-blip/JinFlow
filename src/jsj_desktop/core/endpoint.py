@@ -69,6 +69,9 @@ class Endpoint:
     def __init__(self, base_url=DEFAULT_BASE_URL, token="", keep_alive=True):
         self._conn = None
         self._conn_target = None
+        self._active_sock = None
+        self._aborted = False
+        self._last_used = 0.0
         self._ssl_ctx = None
         self._conn_lock = threading.RLock()
         self.keep_alive = bool(keep_alive)
@@ -87,6 +90,7 @@ class Endpoint:
 
     def close(self):
         """主动关闭缓存的 Keep-Alive 连接。"""
+        self._active_sock = None
         with self._conn_lock:
             conn = self._conn
             self._conn = None
@@ -96,6 +100,71 @@ class Endpoint:
                     conn.close()
                 except Exception:
                     pass
+
+    def abort(self):
+        """无锁强制中断当前正在阻塞读写的底层 Socket（供 GUI 停止按钮毫秒级打断请求）。"""
+        self._aborted = True
+        sock = self._active_sock
+        self._active_sock = None
+        if sock is not None:
+            try:
+                sock.shutdown(2)
+            except Exception:
+                pass
+            # http.client 的 makefile("rb") 会递增 _io_refs，普通 sock.close() 会延迟关闭底层句柄；
+            # 调用 _real_close() 可在 Windows Winsock 与 macOS 下立即唤醒阻塞中的 recv/SSL_read。
+            real_close = getattr(sock, "_real_close", None)
+            if callable(real_close):
+                try:
+                    real_close()
+                except Exception:
+                    pass
+            try:
+                sock.close()
+            except Exception:
+                pass
+        # 若锁当前未被工作线程占用则一并清理连接对象，绝不阻塞 GUI 主线程
+        if self._conn_lock.acquire(blocking=False):
+            try:
+                conn = self._conn
+                self._conn = None
+                self._conn_target = None
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            finally:
+                self._conn_lock.release()
+
+    def warm_up(self, timeout=4):
+        """后台预握手并保活 TLS 连接，使捕获新链接瞬间无需等待 DNS + TCP + TLS 握手。"""
+        if self._aborted or not self.keep_alive:
+            return False
+        parsed = urllib.parse.urlsplit(self.base_url)
+        scheme = (parsed.scheme or "https").lower()
+        host = parsed.hostname or ""
+        if not host or self._has_proxy(scheme):
+            return False
+        port = parsed.port or (443 if scheme == "https" else 80)
+        target = (scheme, host.lower(), port)
+        with self._conn_lock:
+            if (self._conn is not None and self._conn_target == target
+                    and getattr(self._conn, "sock", None) is not None
+                    and (time.monotonic() - self._last_used) < 18.0):
+                return True
+            self.close()
+            try:
+                conn = self._open_connection(scheme, host, port, timeout)
+                conn.connect()
+                self._conn = conn
+                self._conn_target = target
+                self._active_sock = getattr(conn, "sock", None)
+                self._last_used = time.monotonic()
+                return True
+            except Exception:
+                self.close()
+                return False
 
     def set_from_link(self, text):
         parsed = parse_form_url(text)
@@ -130,20 +199,26 @@ class Endpoint:
 
         with self._conn_lock:
             for attempt in range(2):
+                if self._aborted:
+                    return -1, {"_network_error": "AbortedByUser()"}, None
                 reused = (self._conn is not None and self._conn_target == target)
                 conn = self._conn if reused else None
                 try:
                     if conn is None:
                         conn = self._open_connection(scheme, host, port, timeout)
+                        conn.connect()
                         self._conn = conn
                         self._conn_target = target
                     else:
                         conn.timeout = timeout
                         if getattr(conn, "sock", None) is not None:
                             conn.sock.settimeout(timeout)
+                    self._active_sock = getattr(conn, "sock", None)
                     conn.request("POST", path, body=body, headers=headers)
+                    self._active_sock = getattr(conn, "sock", None)
                     resp = conn.getresponse()
                     raw_bytes = resp.read()
+                    self._last_used = time.monotonic()
                     status = resp.status
                     date_hdr = resp.getheader("Date")
                     if reused:
@@ -160,7 +235,7 @@ class Endpoint:
                         return -1, {"_network_error": repr(parse_err)}, None
                 except (http.client.HTTPException, OSError, ssl.SSLError) as err:
                     self.close()
-                    if reused and attempt == 0:
+                    if not self._aborted and reused and attempt == 0:
                         continue
                     return -1, {"_network_error": repr(err)}, None
                 except Exception as err:

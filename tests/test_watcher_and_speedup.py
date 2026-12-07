@@ -589,6 +589,229 @@ class WatcherGuiIntegrationTest(unittest.TestCase):
                 time.sleep(0.01)
             self.assertEqual(win.manager.get("t1").attributes.get("field_slot"), "S2")
 
+    def test_pinned_action_strip_rush_speed_presets_and_stop_buttons(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+                os.environ, {"JSJ_DATA_DIR": tmp}):
+            Path(tmp, "settings.json").write_text(
+                json.dumps({"theme_mode": "dark", "check_update_on_startup": False}),
+                encoding="utf-8",
+            )
+            try:
+                win = MainWindow(data_dir=Path(tmp))
+            except tk.TclError as exc:
+                if "display" in str(exc).lower():
+                    self.skipTest(str(exc))
+                raise
+            self.addCleanup(gc.collect)
+            self.addCleanup(win.destroy)
+            win.withdraw()
+
+            # 1) 验证置顶固定操控条存在「启动脚本 / 脚本演练 / 停止 / 停止全部」且与左栏同步
+            self.assertEqual(win.top_btn_start.cget("text"), "启动脚本")
+            self.assertEqual(win.top_btn_dry.cget("text"), "脚本演练")
+            self.assertEqual(win.top_btn_stop.cget("text"), "停止")
+            self.assertEqual(win.top_btn_stop_all.cget("text"), "停止全部")
+            self.assertEqual(str(win.top_btn_stop.cget("state")), "disabled")
+
+            # 2) 验证冲刺速度档位在主界面、监听面板与持久化配置之间实时同步
+            win._set_rush_interval("0.02")
+            self.assertEqual(win.interval_var.get(), "0.02")
+            self.assertEqual(win._rush_snapshot["interval"], "0.02")
+            self.assertEqual(win.manager.settings.load()["watcher_interval"], "0.02")
+            win._show_watcher()
+            self.assertEqual(win.watcher_window.btn_start.cget("text"), "启动脚本")
+            self.assertEqual(win.watcher_window.btn_dry.cget("text"), "脚本演练")
+            self.assertEqual(win.watcher_window.btn_stop.cget("text"), "停止")
+            win.watcher_window._apply_speed_preset("0.03")
+            self.assertEqual(win.interval_var.get(), "0.03")
+            self.assertEqual(win.manager.settings.load()["watcher_interval"], "0.03")
+
+
+class NativeClipboardAndInstantStopTest(unittest.TestCase):
+    def test_zero_width_chars_and_sequence_based_recopy_response(self):
+        from jsj_desktop.watcher import (
+            NativeClipboardMonitor,
+            prevent_background_throttling,
+        )
+
+        # QQ 富文本常见的零宽空格不能破坏链接提取
+        dirty = "报名通知\u200b：https://\u200bjsj.top/f/ZwTok88\ufeff快抢"
+        self.assertEqual(
+            extract_form_links(dirty),
+            [("https://jsj.top", "ZwTok88", "https://jsj.top/f/ZwTok88")],
+        )
+
+        # 后台防降频/防 App Nap 接口在当前平台安全可调
+        self.assertIsInstance(prevent_background_throttling(), bool)
+
+        tracker = ClipboardTracker()
+        # 开启监听前剪贴板已有某链接（seq=100）：作为基线不误触
+        tracker.seed("https://jsj.top/f/SameTok9", seq=100)
+        self.assertEqual(
+            tracker.poll_event("https://jsj.top/f/SameTok9", seq=100), []
+        )
+
+        # 用户切到 QQ 对同一条链接点了一次「复制」（系统序列号递增为 101）→ 必须立即触发！
+        ev1 = tracker.poll_event(
+            "https://jsj.top/f/SameTok9", seq=101,
+            active_tokens=set(), debounce_seconds=0.5,
+        )
+        self.assertEqual(len(ev1), 1)
+        self.assertTrue(ev1[0]["accepted"])
+
+        # 0.1s 内手抖连按第二次 Ctrl+C（seq=102）→ 防抖拦截并给出明确原因（不静默）
+        ev2 = tracker.poll_event(
+            "https://jsj.top/f/SameTok9", seq=102,
+            active_tokens=set(), debounce_seconds=0.5,
+        )
+        self.assertFalse(ev2[0]["accepted"])
+        self.assertIn("防连按", ev2[0]["reason"])
+
+        # 任务仍在运行该表单时再复制（seq=103）→ 提示正在运行中
+        ev3 = tracker.poll_event(
+            "https://jsj.top/f/SameTok9", seq=103,
+            active_tokens={"SameTok9"}, debounce_seconds=0.0,
+        )
+        self.assertFalse(ev3[0]["accepted"])
+        self.assertIn("运行中", ev3[0]["reason"])
+
+        # 任务停止/结束后，用户再次复制同一链接（seq=104）→ 立即再次触发！
+        ev4 = tracker.poll_event(
+            "https://jsj.top/f/SameTok9", seq=104,
+            active_tokens=set(), debounce_seconds=0.0,
+        )
+        self.assertTrue(ev4[0]["accepted"])
+
+        # 验证后台守护监听器可通过注入 fallback_reader 在毫秒级捕获变更
+        captured = []
+        done = threading.Event()
+        box = {"text": "初始无链接"}
+
+        def on_change(text, seq):
+            captured.append((text, seq))
+            done.set()
+
+        mon = NativeClipboardMonitor(
+            on_clipboard_change=on_change,
+            interval=0.01,
+            fallback_reader=lambda: box["text"],
+        )
+        mon._backend = None  # 强制走可注入通道做跨平台确定性测试
+        try:
+            mon.start()
+            t0 = time.perf_counter()
+            box["text"] = "群通知 https://jsj.top/f/FastBg1"
+            self.assertTrue(done.wait(0.3), "后台剪贴板线程未在预期毫秒级时间内响应")
+            self.assertLess(time.perf_counter() - t0, 0.25)
+            self.assertIn("FastBg1", captured[0][0])
+        finally:
+            mon.stop()
+
+    def test_instant_stop_aborts_blocking_network_socket_immediately(self):
+        entered_request = threading.Event()
+        release_server = threading.Event()
+
+        class HangingHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                _ = self.rfile.read(length)
+                entered_request.set()
+                # 模拟网络卡死/长耗时阻塞 10 秒
+                release_server.wait(10.0)
+                try:
+                    body = b'{"data":{"publishedForm":null}}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+
+            def log_message(self, *_args):
+                pass
+
+        class QuietServer(ThreadingHTTPServer):
+            def handle_error(self, *_args):
+                pass
+
+        server = QuietServer(("127.0.0.1", 0), HangingHandler)
+        port = server.server_address[1]
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+        tmp = tempfile.TemporaryDirectory()
+        q = queue.Queue()
+        manager = TaskManager(q, data_dir=Path(tmp.name))
+        try:
+            with patch("urllib.request.getproxies", return_value={}):
+                ep = Endpoint(f"http://127.0.0.1:{port}", "HangTok1",
+                              keep_alive=True)
+                ep.set_from_link = lambda _text: True
+                r = manager.start(
+                    "t1",
+                    {"link": f"http://127.0.0.1:{port}/f/HangTok1",
+                     "auto_reply": True},
+                    endpoint=ep,
+                )
+                self.assertTrue(r["ok"])
+                self.assertTrue(entered_request.wait(2.0), "请求未到达测试服务器")
+                self.assertTrue(manager.get("t1").running)
+
+                # 点击停止：必须毫秒级打断底层阻塞 Socket，绝不等 10 秒超时！
+                t0 = time.perf_counter()
+                stop_res = manager.stop("t1")
+                stop_call_elapsed = time.perf_counter() - t0
+                self.assertTrue(stop_res["ok"])
+                self.assertFalse(manager.get("t1").running,
+                                 "点击停止后任务状态必须立即变为非运行")
+                self.assertLess(stop_call_elapsed, 0.1,
+                                "stop() 不得阻塞主线程")
+
+                manager.get("t1").thread.join(timeout=1.0)
+                self.assertFalse(manager.get("t1").thread.is_alive(),
+                                 "后台线程未在 Socket abort 后立即退出")
+        finally:
+            release_server.set()
+            manager.stop_all()
+            server.shutdown()
+            server.server_close()
+            tmp.cleanup()
+
+    def test_quick_mode_preserves_custom_rush_speed_interval(self):
+        from jsj_desktop.data.config_store import ConfigStore
+
+        class CollectLogs(EventSink):
+            def __init__(self):
+                self.logs = []
+
+            def log(self, level, text):
+                self.logs.append(text)
+
+        payload = _non_countdown_payload()
+        ep = CountingEndpoint(payload)
+        sink = CollectLogs()
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(Path(tmp) / "报名信息.json")
+            store.write("https://jsj.top/f/EXAMPLE", {
+                "姓名": "<姓名占位>", "学号": "<学号占位>",
+                "培养层次": "硕士", "年级": "2024级", "班级": "甲班",
+                "电话": "<电话占位>",
+            })
+            ctx = TaskContext(
+                "t1", store,
+                RunConfig(link="https://jsj.top/f/EXAMPLE", quick=True,
+                          lead="-2", interval="0.02", timeout="25",
+                          auto_reply=True),
+                sink=sink, endpoint=ep,
+            )
+            summary = run(ctx)
+            self.assertTrue(summary["success"])
+            joined = "\n".join(sink.logs)
+            self.assertIn("间隔 0.02s", joined,
+                          "--quick 模式不得覆盖用户设定的冲刺间隔速度")
+
 
 if __name__ == "__main__":
     unittest.main()

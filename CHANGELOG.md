@@ -3,6 +3,18 @@
 产品版本和发布修订由 `src/jsj_desktop/__init__.py`、包元数据及 `update/latest.json`
 共同记录。发布前运行 `tools/check_update_channel.py --offline` 校验标签和安装包版本。
 
+## 2.3.0 修订 1（2026-12-08）
+
+### 修复与强化：后台常驻毫秒级剪贴板监听、冲刺调速与即时强制停止
+- **系统原生后台毫秒级剪贴板监听与防休眠**（`src/jsj_desktop/watcher/native_clipboard.py`）：
+  - Windows 采用独立守护线程 Win32 `AddClipboardFormatListener`（`WM_CLIPBOARDUPDATE` 内核中断）+ `GetClipboardSequenceNumber` 双通道检测 + 带锁冲突微秒重试的 `CF_UNICODETEXT` 直读，并调用 `SetProcessInformation` 关闭后台 EcoQoS 执行降频与定时器合并；
+  - macOS 调用 `NSProcessInfo` 禁用后台 App Nap，并在独立守护线程直读 `NSPasteboard.generalPasteboard.changeCount` 与 UTF-8 文本（严格采用固定签名 `CFUNCTYPE` 兼容 Intel 与 Apple Silicon ARM64 ABI）；
+  - 开启监听后后台自动维护到 `jsj.top` 的 HTTPS Keep-Alive 预热连接池，复制瞬间直接在后台线程跳过握手发起预读与多任务启动；清洗富文本零宽字符，并支持基于系统序列号的二次复制重触发（运行中或 1 秒防连按给出明确提示，不再静默无反应）。
+- **置顶启停操控条与冲刺速度自由调节**：
+  - 主界面新增不随长表单滚走的置顶操控与调速条，并在「极速监听」面板内同步集成 `启动脚本`、`脚本演练`、`停止`（及 `停止全部`）按钮与 `提前量 / 间隔 / 时长` 冲刺参数及 `极速 0.02s / 高频 0.03s / 标准 0.05s / 稳健 0.10s` 速度档位；
+  - 修复勾选 `--quick` 时重置自定义冲刺间隔的问题，冲刺速度修改后自动持久化并同步至空闲任务。
+- **毫秒级强制停止**：`Endpoint.abort()` 支持无锁强制打断正在阻塞读写的底层 Socket（`_real_close`），`calibrate_clock` 全程响应 `stop_event`，修复任务启动后在校时、慢网络或多任务并行状态下无法立即停止的问题。
+
 ## 2.3.0（2026-12-07）
 
 ### 新增：剪贴板极速监听与多任务联动抢报（Windows & macOS）

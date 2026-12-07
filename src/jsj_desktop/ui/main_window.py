@@ -32,7 +32,12 @@ from ..core.mapping import match_config_to_chosen
 from ..core.rules import is_visible
 from ..data import paths as data_paths
 from ..tasks.manager import TaskManager
-from ..watcher import ClipboardTracker, WatcherCoordinator
+from ..watcher import (
+    ClipboardTracker,
+    NativeClipboardMonitor,
+    WatcherCoordinator,
+    prevent_background_throttling,
+)
 from .theme import (PALETTE, apply as apply_theme, detect_system_mode,
                     font_family, normalize_mode, refresh_tree)
 from .widgets import (LiquidDock, LogView, ScrollableFrame, SpecularBar,
@@ -86,8 +91,26 @@ class MainWindow(Tk):
         self._task_buttons_map = {}
         self._available_update = None
         self._manual_update_check = False
+        prevent_background_throttling()
+        self.lead_var = StringVar(value=str(saved.get("watcher_lead", "-6")))
+        self.interval_var = StringVar(value=str(saved.get("watcher_interval", "0.05")))
+        self.timeout_var = StringVar(value=str(saved.get("watcher_timeout", "40")))
+        self._rush_snapshot = {
+            "lead": self.lead_var.get().strip() or "-6",
+            "interval": self.interval_var.get().strip() or "0.05",
+            "timeout": self.timeout_var.get().strip() or "40",
+        }
+        self._task_payloads_snapshot = {}
+        for _rv in (self.lead_var, self.interval_var, self.timeout_var):
+            _rv.trace_add("write", self._on_rush_vars_changed)
+
         self.clipboard_tracker = ClipboardTracker()
         self.watcher_coordinator = WatcherCoordinator(self.manager)
+        self.native_clipboard = NativeClipboardMonitor(
+            on_clipboard_change=self._on_native_clipboard_change,
+            interval=0.015,
+            fallback_reader=self._read_clipboard_safe,
+        )
         self._watcher_settings = dict(saved)
         self._watcher_enabled = bool(saved.get("watcher_enabled", False))
         self._last_clipboard_poll = 0.0
@@ -98,6 +121,7 @@ class MainWindow(Tk):
         self._build_specular_top()
         self._build_header()
         self._build_cards()
+        self._build_action_strip()
         self._build_main()
         self._build_dock()
         self._build_overlays()
@@ -106,7 +130,7 @@ class MainWindow(Tk):
         self.autoscroll_var.set(bool(saved.get("auto_scroll", True)))
         self.update_var.set(bool(saved.get("check_update_on_startup", True)))
         if self._watcher_enabled:
-            self._seed_clipboard_baseline()
+            self._start_native_watcher()
         self._sync_watcher_indicators()
         self._sync_dock_status()
         self.protocol("WM_DELETE_WINDOW", self.close)
@@ -376,6 +400,66 @@ class MainWindow(Tk):
             cards.columnconfigure(i, weight=1, uniform="status")
             self.cards[key] = c
 
+    def _build_action_strip(self):
+        """置顶固定操控与冲刺调速栏：不随长表单滚走，随时可调冲刺速度、启动、演练或一键停止。"""
+        strip = tk.Frame(
+            self, bg=PALETTE["surface"],
+            highlightbackground=PALETTE["border"],
+            highlightthickness=1, padx=10, pady=6,
+        )
+        strip.pack(fill=X, padx=14, pady=(0, 8))
+        self.action_strip = strip
+
+        self.top_btn_start = ttk.Button(
+            strip, text="启动脚本", style="Primary.TButton",
+            command=lambda: self._start(False))
+        self.top_btn_start.pack(side=LEFT, padx=(0, 6))
+
+        self.top_btn_dry = ttk.Button(
+            strip, text="脚本演练",
+            command=lambda: self._start(True))
+        self.top_btn_dry.pack(side=LEFT, padx=(0, 6))
+
+        self.top_btn_stop = ttk.Button(
+            strip, text="停止", style="Danger.TButton",
+            command=self._stop, state="disabled")
+        self.top_btn_stop.pack(side=LEFT, padx=(0, 6))
+
+        self.top_btn_stop_all = ttk.Button(
+            strip, text="停止全部", style="SmDanger.TButton",
+            command=self._stop_all, state="disabled")
+        self.top_btn_stop_all.pack(side=LEFT, padx=(0, 12))
+
+        tk.Frame(strip, width=1, bg=PALETTE["border"]).pack(
+            side=LEFT, fill=Y, padx=(0, 10), pady=2)
+
+        ttk.Label(strip, text="冲刺参数", style="Teal.TLabel").pack(
+            side=LEFT, padx=(0, 8))
+        for label, var, width in (
+            ("提前量(s)", self.lead_var, 5),
+            ("间隔(s)", self.interval_var, 6),
+            ("时长(s)", self.timeout_var, 5),
+        ):
+            ttk.Label(strip, text=label, style="InsetKey.TLabel").pack(
+                side=LEFT, padx=(0, 3))
+            ent = ttk.Entry(strip, textvariable=var, width=width,
+                            style="Param.TEntry")
+            ent.pack(side=LEFT, padx=(0, 8))
+            ent.bind("<FocusOut>", lambda _e: self._persist_rush_params())
+
+        for p_label, p_val in (("极速0.02s", "0.02"),
+                               ("标准0.05s", "0.05"),
+                               ("稳健0.10s", "0.10")):
+            ttk.Button(
+                strip, text=p_label, style="Sm.TButton",
+                command=lambda v=p_val: self._set_rush_interval(v),
+            ).pack(side=LEFT, padx=2)
+
+        ttk.Button(
+            strip, text="监听设置…", style="Sm.TButton",
+            command=self._show_watcher,
+        ).pack(side=RIGHT)
+
     def _build_main(self):
         main = ttk.Frame(self)
         main.pack(fill=BOTH, expand=True, padx=14, pady=(0, 6))
@@ -530,9 +614,6 @@ class MainWindow(Tk):
             anchor="w", pady=(12, 4))
         grid3 = ttk.Frame(body, style="Card.TFrame")
         grid3.pack(fill=X)
-        self.lead_var = StringVar(value="-6")
-        self.interval_var = StringVar(value="0.05")
-        self.timeout_var = StringVar(value="40")
         for i, (label, var) in enumerate([("提前量(秒)", self.lead_var),
                                           ("间隔(秒)", self.interval_var),
                                           ("时长(秒)", self.timeout_var)]):
@@ -543,28 +624,44 @@ class MainWindow(Tk):
                       padx=(0 if i == 0 else 4, 0 if i == 2 else 4))
             grid3.columnconfigure(i, weight=1, uniform="rush-param")
             ttk.Label(cell, text=label, style="InsetKey.TLabel").pack(anchor="w")
-            ttk.Entry(cell, textvariable=var, style="Param.TEntry").pack(
-                fill=X, pady=(3, 0))
+            ent = ttk.Entry(cell, textvariable=var, style="Param.TEntry")
+            ent.pack(fill=X, pady=(3, 0))
+            ent.bind("<FocusOut>", lambda _e: self._persist_rush_params())
+        speed_row = ttk.Frame(body, style="Card.TFrame")
+        speed_row.pack(fill=X, pady=(6, 0))
+        ttk.Label(speed_row, text="速度档位：", style="CardHint.TLabel").pack(side=LEFT)
+        for p_label, p_val in (("极速 0.02s", "0.02"),
+                               ("高频 0.03s", "0.03"),
+                               ("标准 0.05s", "0.05"),
+                               ("稳健 0.10s", "0.10")):
+            ttk.Button(
+                speed_row, text=p_label, style="Sm.TButton",
+                command=lambda v=p_val: self._set_rush_interval(v),
+            ).pack(side=LEFT, padx=2)
         self._register_wrap_label(ttk.Label(
             body, text="提前量为正数＝开放前开始冲；默认 -6 表示开放后 6 秒起跑"
-            "（原脚本默认值）。", style="CardHint.TLabel",
+            "（原脚本默认值）。间隔越小冲刺越快。", style="CardHint.TLabel",
             wraplength=380)).pack(anchor="w", pady=(6, 10))
 
         btns = ttk.Frame(body, style="Card.TFrame")
         btns.pack(fill=X)
-        btns.columnconfigure(0, weight=15)
+        btns.columnconfigure(0, weight=14)
         btns.columnconfigure(1, weight=10)
         btns.columnconfigure(2, weight=8)
+        btns.columnconfigure(3, weight=8)
         self.btn_start = ttk.Button(btns, text="启动脚本",
                                     style="Primary.TButton",
                                     command=lambda: self._start(False))
-        self.btn_start.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.btn_start.grid(row=0, column=0, sticky="ew", padx=(0, 5))
         self.btn_dry = ttk.Button(btns, text="演练自检",
                                   command=lambda: self._start(True))
-        self.btn_dry.grid(row=0, column=1, sticky="ew", padx=(0, 6))
+        self.btn_dry.grid(row=0, column=1, sticky="ew", padx=(0, 5))
         self.btn_stop = ttk.Button(btns, text="停止", style="Danger.TButton",
                                    command=self._stop, state="disabled")
-        self.btn_stop.grid(row=0, column=2, sticky="ew")
+        self.btn_stop.grid(row=0, column=2, sticky="ew", padx=(0, 5))
+        self.btn_stop_all = ttk.Button(btns, text="全停", style="SmDanger.TButton",
+                                       command=self._stop_all, state="disabled")
+        self.btn_stop_all.grid(row=0, column=3, sticky="ew")
 
     def _on_time_mode(self, _event=None):
         idx = self.time_mode_cb.current()
@@ -870,13 +967,19 @@ class MainWindow(Tk):
                     if not self._manual_update_check:
                         self._show_update_banner(payload)
                     continue
+                if kind == "watcher_triggered":
+                    self._toast("⚡ 秒级捕获群链接，正在启动抢报：%s" % payload)
+                    continue
+                if kind == "watcher_ignored":
+                    self._toast(str(payload), "warn")
+                    continue
                 if kind == "watcher_result":
                     self._handle_watcher_result(payload)
                     continue
                 self.manager.apply_event(kind, tid, payload)
                 self._handle_event(kind, tid, payload)
         except queue.Empty:
-            delay = 100
+            delay = 25 if self.__dict__.get("_watcher_enabled", False) else 100
         now = now_beijing()
         clock = now.strftime("%Y-%m-%d %H:%M:%S")
         left_scroll = self.__dict__.get("left_scroll")
@@ -889,8 +992,11 @@ class MainWindow(Tk):
                 self._render_task_tabs()
                 if self._tick_countdown():
                     self._render_state()
-        if (not transitioning and getattr(self, "_watcher_enabled", False) and
-                time.monotonic() - getattr(self, "_last_clipboard_poll", 0.0) >= 0.12):
+        nc = self.__dict__.get("native_clipboard")
+        if (not transitioning
+                and self.__dict__.get("_watcher_enabled", False)
+                and (nc is None or not nc.has_native_backend)
+                and time.monotonic() - self.__dict__.get("_last_clipboard_poll", 0.0) >= 0.04):
             self._last_clipboard_poll = time.monotonic()
             self._poll_clipboard()
         if (not transitioning and self.theme_mode == "system" and
@@ -1073,14 +1179,34 @@ class MainWindow(Tk):
     def _update_buttons(self):
         t = self.manager.get(self.active_task)
         running = bool(t and t.running)
-        try:
-            for button, disabled in ((self.btn_start, running), (self.btn_dry, running),
-                                     (self.btn_stop, not running)):
+        any_running_fn = getattr(self.manager, "any_running", None)
+        any_run = bool(any_running_fn()) if callable(any_running_fn) else running
+        pairs = [
+            (getattr(self, "btn_start", None), running),
+            (getattr(self, "btn_dry", None), running),
+            (getattr(self, "btn_stop", None), not (running or any_run)),
+            (getattr(self, "btn_stop_all", None), not any_run),
+            (getattr(self, "top_btn_start", None), running),
+            (getattr(self, "top_btn_dry", None), running),
+            (getattr(self, "top_btn_stop", None), not (running or any_run)),
+            (getattr(self, "top_btn_stop_all", None), not any_run),
+        ]
+        for button, disabled in pairs:
+            if button is None:
+                continue
+            try:
                 state = "disabled" if disabled else "normal"
                 if str(button.cget("state")) != state:
                     button.configure(state=state)
-        except tk.TclError:
-            pass
+            except tk.TclError:
+                pass
+        w_win = getattr(self, "watcher_window", None)
+        if w_win is not None:
+            try:
+                if w_win.winfo_exists():
+                    w_win.sync_run_buttons()
+            except tk.TclError:
+                pass
 
     def _save_ui(self):
         self.task_ui[self.active_task] = {
@@ -1095,6 +1221,7 @@ class MainWindow(Tk):
             "form": json.loads(json.dumps(self.form, default=str)),
             "cfg": json.loads(json.dumps(self.cfg, default=str)),
         }
+        self._refresh_task_payloads_snapshot()
 
     def _apply_ui(self, u):
         self.link_var.set(u.get("link", ""))
@@ -1189,7 +1316,18 @@ class MainWindow(Tk):
 
     def _stop_all(self):
         self.manager.stop_all()
+        self._render_task_tabs()
+        self._render_state()
+        self._update_buttons()
         self._toast("已向所有运行中的任务发送停止信号", "warn")
+
+    def _stop_running_tasks(self):
+        """监听面板/快捷停止：若多个任务在跑则一键全停，单任务则停当前任务。"""
+        running_list = [x for x in self.manager.list() if x.get("running")]
+        if len(running_list) > 1:
+            self._stop_all()
+        else:
+            self._stop()
 
     # ==================== 运行状态 ====================
     def _render_state(self):
@@ -1561,18 +1699,35 @@ class MainWindow(Tk):
             "smart_match": bool(w_cfg.get("watcher_smart_match", True)),
             "custom_aliases": str(w_cfg.get("watcher_custom_aliases") or ""),
         }
+        self._persist_rush_params()
         r = self.manager.start(self.active_task, payload)
         if r["ok"]:
             self._toast("演练已启动（不会提交）" if dry else "脚本已启动", "ok")
             self.log_view.focus_set()
         else:
             self._toast("启动失败：" + r["error"], "err")
+        self._render_task_tabs()
+        self._render_state()
         self._update_buttons()
 
     def _stop(self):
-        r = self.manager.stop(self.active_task)
-        self._toast("已停止脚本" if r["ok"] else r["error"],
-                    "warn" if r["ok"] else "err")
+        t = self.manager.get(self.active_task)
+        if t and t.running:
+            r = self.manager.stop(self.active_task)
+            other_running = self.manager.any_running()
+            if r["ok"] and other_running:
+                self._toast("已停止脚本（其它并行任务仍在运行，点「停止全部」可全停）", "warn")
+            else:
+                self._toast("已停止脚本" if r["ok"] else r["error"],
+                            "warn" if r["ok"] else "err")
+        elif self.manager.any_running():
+            res = self.manager.stop_all()
+            self._toast("已停止脚本（共停止 %d 个后台运行任务）"
+                        % res.get("stopped", 0), "warn")
+        else:
+            self._toast("当前没有运行中的脚本", "err")
+        self._render_task_tabs()
+        self._render_state()
         self._update_buttons()
 
     # ==================== 多人档案 ====================
@@ -1965,7 +2120,77 @@ class MainWindow(Tk):
             "5) 多人报名用顶部「+ 新建任务」，每个任务独立配置与时间，最多 8 个；\n"
             "6) 开启顶栏或底部「⚡ 极速监听」后，在 QQ 群点一下复制链接即可自动预读并并行开抢。"))
 
-    # -------------------- 剪贴板极速监听 --------------------
+    # -------------------- 冲刺调速与剪贴板极速监听 --------------------
+    def _on_rush_vars_changed(self, *_args):
+        try:
+            self._rush_snapshot = {
+                "lead": self.lead_var.get().strip() or "-6",
+                "interval": self.interval_var.get().strip() or "0.05",
+                "timeout": self.timeout_var.get().strip() or "40",
+            }
+        except tk.TclError:
+            pass
+
+    def _persist_rush_params(self):
+        self._on_rush_vars_changed()
+        snap = dict(self._rush_snapshot)
+        data = self.manager.settings.load()
+        changed = (
+            data.get("watcher_lead") != snap["lead"]
+            or data.get("watcher_interval") != snap["interval"]
+            or data.get("watcher_timeout") != snap["timeout"]
+        )
+        if changed:
+            data["watcher_lead"] = snap["lead"]
+            data["watcher_interval"] = snap["interval"]
+            data["watcher_timeout"] = snap["timeout"]
+            self.manager.settings.save(data)
+            self._watcher_settings = dict(data)
+        # 同步到当前及尚未在运行的空闲任务默认参数
+        for item in self.manager.list():
+            t_obj = self.manager.get(item["id"])
+            if t_obj and not t_obj.running:
+                t_obj.cfg["lead"] = snap["lead"]
+                t_obj.cfg["interval"] = snap["interval"]
+                t_obj.cfg["timeout"] = snap["timeout"]
+            ui_cached = self.task_ui.get(item["id"])
+            if ui_cached is not None and item["id"] == self.active_task:
+                ui_cached["lead"] = snap["lead"]
+                ui_cached["interval"] = snap["interval"]
+                ui_cached["timeout"] = snap["timeout"]
+        self._refresh_task_payloads_snapshot()
+
+    def _set_rush_interval(self, value):
+        self.interval_var.set(str(value))
+        self._persist_rush_params()
+        self._toast("冲刺提交间隔已设为 %ss" % value, "ok")
+
+    def _refresh_task_payloads_snapshot(self):
+        snap = dict(getattr(self, "_rush_snapshot", {}) or {})
+        out = {}
+        for item in self.manager.list():
+            tid = item["id"]
+            ui_saved = self.task_ui.get(tid)
+            if ui_saved:
+                out[tid] = {
+                    "quick": bool(ui_saved.get("quick")),
+                    "time_mode": str(ui_saved.get("time_mode", "1")),
+                    "manual_time": str(ui_saved.get("manual_time", "")),
+                    "lead": str(ui_saved.get("lead") or snap.get("lead", "-6")),
+                    "interval": str(ui_saved.get("interval") or snap.get("interval", "0.05")),
+                    "timeout": str(ui_saved.get("timeout") or snap.get("timeout", "40")),
+                    "auto_reply": True,
+                }
+            else:
+                t = self.manager.get(tid)
+                cfg = dict(t.cfg) if t else {}
+                cfg.setdefault("lead", snap.get("lead", "-6"))
+                cfg.setdefault("interval", snap.get("interval", "0.05"))
+                cfg.setdefault("timeout", snap.get("timeout", "40"))
+                out[tid] = cfg
+        self._task_payloads_snapshot = out
+        return out
+
     def _sync_watcher_indicators(self):
         btn = getattr(self, "watcher_toggle_btn", None)
         if btn is not None:
@@ -1984,9 +2209,64 @@ class MainWindow(Tk):
         except tk.TclError:
             return None
 
-    def _seed_clipboard_baseline(self):
-        cur = self._read_clipboard_safe()
-        self.clipboard_tracker.seed(cur if cur is not None else "")
+    def _start_native_watcher(self):
+        self._save_ui()
+        seq, text = self.native_clipboard.start()
+        if text is None:
+            text = self._read_clipboard_safe() or ""
+        self.clipboard_tracker.seed(text, seq=seq)
+        self.watcher_coordinator.start_prewarm()
+
+    def _pause_native_watcher(self):
+        self.native_clipboard.pause()
+        self.watcher_coordinator.stop_prewarm()
+
+    def _on_native_clipboard_change(self, raw_text, seq):
+        """在原生后台监听线程中直接响应（零 GUI 线程依赖，窗口最小化久置仍毫秒级开抢）。"""
+        if not getattr(self, "_watcher_enabled", False):
+            return
+        w_cfg = dict(getattr(self, "_watcher_settings", {}) or {})
+        events = self.clipboard_tracker.poll_event(
+            raw_text,
+            seq=seq,
+            include_keywords=w_cfg.get("watcher_include_keywords", ""),
+            exclude_keywords=w_cfg.get("watcher_exclude_keywords", ""),
+            active_tokens=self.watcher_coordinator.active_tokens(),
+        )
+        for ev in events:
+            if not ev.get("accepted"):
+                reason = ev.get("reason", "")
+                self.manager.log(
+                    self.active_task, "info",
+                    "[极速监听] 忽略剪贴板链接 %s：%s"
+                    % (ev.get("form_url", ""), reason))
+                self.event_queue.put(("watcher_ignored", self.active_task, reason))
+                continue
+            self._dispatch_from_any_thread(
+                ev["base_url"], ev["token"], ev["form_url"], notify_ui=True)
+
+    def _dispatch_from_any_thread(self, base_url, token, form_url, notify_ui=True):
+        w_cfg = dict(getattr(self, "_watcher_settings", {}) or {})
+        rush_snap = dict(getattr(self, "_rush_snapshot", {}) or {})
+        options = {
+            "action": w_cfg.get("watcher_action", "auto_start"),
+            "target": w_cfg.get("watcher_target", "all_idle"),
+            "active_task": self.active_task,
+            "smart_match": bool(w_cfg.get("watcher_smart_match", True)),
+            "custom_aliases": str(w_cfg.get("watcher_custom_aliases") or ""),
+            "open_browser_on_captcha": bool(
+                w_cfg.get("watcher_open_browser_on_captcha", True)),
+            "lead": rush_snap.get("lead") or w_cfg.get("watcher_lead", "-6"),
+            "interval": rush_snap.get("interval") or w_cfg.get("watcher_interval", "0.05"),
+            "timeout": rush_snap.get("timeout") or w_cfg.get("watcher_timeout", "40"),
+        }
+        payloads = dict(getattr(self, "_task_payloads_snapshot", {}) or {})
+        if notify_ui:
+            self.event_queue.put(("watcher_triggered", self.active_task, form_url))
+        self.watcher_coordinator.dispatch_async(
+            base_url, token, form_url,
+            options=options, task_payloads=payloads,
+        )
 
     def _toggle_watcher(self):
         data = self.manager.settings.load()
@@ -1999,19 +2279,27 @@ class MainWindow(Tk):
         was_enabled = bool(self._watcher_enabled)
         self._watcher_settings = dict(data or {})
         self._watcher_enabled = bool(self._watcher_settings.get("watcher_enabled", False))
+        if self._watcher_settings.get("watcher_interval"):
+            cur_iv = self.interval_var.get().strip()
+            if cur_iv != str(self._watcher_settings["watcher_interval"]):
+                self.interval_var.set(str(self._watcher_settings["watcher_interval"]))
+        self._persist_rush_params()
         if self._watcher_enabled and not was_enabled:
-            self._seed_clipboard_baseline()
+            self._start_native_watcher()
+        elif not self._watcher_enabled and was_enabled:
+            self._pause_native_watcher()
         self._sync_watcher_indicators()
         win = getattr(self, "watcher_window", None)
         if win is not None:
             try:
                 if win.winfo_exists():
                     win.load_from_settings()
+                    win.sync_run_buttons()
             except tk.TclError:
                 pass
         if announce:
             if self._watcher_enabled:
-                self._toast("⚡ 已开启剪贴板极速监听：在 QQ 群复制链接即可自动开抢", "ok")
+                self._toast("⚡ 已开启后台极速监听（TLS 热连接已就绪，在 QQ 群点复制秒级开抢）", "ok")
             else:
                 self._toast("剪贴板极速监听已关闭", "warn")
 
@@ -2040,16 +2328,18 @@ class MainWindow(Tk):
             self._toast("无法打开监听设置：%s" % e, "err")
 
     def _on_watcher_clear_dedup(self):
-        cur = self._read_clipboard_safe()
-        self.clipboard_tracker.clear_seen(
-            current_text=cur if cur is not None else "")
+        seq, cur = self.native_clipboard.current_snapshot()
+        if cur is None:
+            cur = self._read_clipboard_safe() or ""
+        self.clipboard_tracker.clear_seen(current_text=cur)
+        self.clipboard_tracker._last_seq = seq
         win = getattr(self, "watcher_window", None)
         if win is not None and win.winfo_exists():
             win.refresh_history(
                 self.watcher_coordinator.list_history(),
                 self.clipboard_tracker.seen_count,
             )
-        self._toast("已清空防重缓存，再次复制同一链接将重新触发", "ok")
+        self._toast("已清空防重缓存，再次复制任意链接即刻触发", "ok")
 
     def _on_watcher_replay(self, item):
         base_url = str(item.get("base_url") or "")
@@ -2065,10 +2355,12 @@ class MainWindow(Tk):
         if raw is None:
             return
         w_cfg = getattr(self, "_watcher_settings", {}) or {}
-        events = self.clipboard_tracker.poll_text(
+        events = self.clipboard_tracker.poll_event(
             raw,
+            seq=None,
             include_keywords=w_cfg.get("watcher_include_keywords", ""),
             exclude_keywords=w_cfg.get("watcher_exclude_keywords", ""),
+            active_tokens=self.watcher_coordinator.active_tokens(),
         )
         for ev in events:
             if not ev.get("accepted"):
@@ -2082,42 +2374,13 @@ class MainWindow(Tk):
 
     def _collect_all_task_payloads(self):
         self._save_ui()
-        out = {}
-        for item in self.manager.list():
-            tid = item["id"]
-            ui_saved = self.task_ui.get(tid)
-            if ui_saved:
-                out[tid] = {
-                    "quick": bool(ui_saved.get("quick")),
-                    "time_mode": str(ui_saved.get("time_mode", "1")),
-                    "manual_time": str(ui_saved.get("manual_time", "")),
-                    "lead": str(ui_saved.get("lead", "-6")),
-                    "interval": str(ui_saved.get("interval", "0.05")),
-                    "timeout": str(ui_saved.get("timeout", "40")),
-                    "auto_reply": True,
-                }
-            else:
-                t = self.manager.get(tid)
-                out[tid] = dict(t.cfg) if t else {}
-        return out
+        return dict(self._task_payloads_snapshot)
 
     def _trigger_captured_link(self, base_url, token, form_url):
-        w_cfg = dict(getattr(self, "_watcher_settings", {}) or {})
-        options = {
-            "action": w_cfg.get("watcher_action", "auto_start"),
-            "target": w_cfg.get("watcher_target", "all_idle"),
-            "active_task": self.active_task,
-            "smart_match": bool(w_cfg.get("watcher_smart_match", True)),
-            "custom_aliases": str(w_cfg.get("watcher_custom_aliases") or ""),
-            "open_browser_on_captcha": bool(
-                w_cfg.get("watcher_open_browser_on_captcha", True)),
-        }
-        payloads = self._collect_all_task_payloads()
-        self._toast("⚡ 捕获群链接，正在单次预读并联动分发：%s" % form_url)
-        self.watcher_coordinator.dispatch_async(
-            base_url, token, form_url,
-            options=options, task_payloads=payloads,
-        )
+        self._collect_all_task_payloads()
+        self._toast("⚡ 秒级捕获群链接，正在预读并联动分发：%s" % form_url)
+        self._dispatch_from_any_thread(
+            base_url, token, form_url, notify_ui=False)
 
     def _handle_watcher_result(self, result):
         # 同步各被更新任务的 UI 缓存及当前任务视图
@@ -2334,6 +2597,18 @@ class MainWindow(Tk):
 
     def destroy(self):
         self._closed = True
+        nc = self.__dict__.get("native_clipboard")
+        if nc is not None:
+            try:
+                nc.stop()
+            except Exception:
+                pass
+        wc = self.__dict__.get("watcher_coordinator")
+        if wc is not None:
+            try:
+                wc.stop_prewarm()
+            except Exception:
+                pass
         for timer in (self._window_transition_after, self._poll_after,
                       self._toast_after, self._update_result_after,
                       self._startup_update_after):

@@ -80,6 +80,13 @@ class GuiInputProvider(InputProvider):
         with self.lock:
             return list(self.pending.keys())
 
+    def cancel_all(self):
+        with self.lock:
+            items = list(self.pending.values())
+            self.pending.clear()
+        for item in items:
+            item["event"].set()
+
     def ask_text(self, field, default_code):
         return self._ask("text", field, default_code or "")
 
@@ -142,6 +149,8 @@ class Task:
         self.logs = []
         self.thread = None
         self.stop_event = threading.Event()
+        self.endpoint = None
+        self._stopping = False
         self.provider = None
         self.start_time = None
         self.exit_code = None
@@ -149,7 +158,7 @@ class Task:
 
     @property
     def running(self):
-        return bool(self.thread and self.thread.is_alive())
+        return bool(not self._stopping and self.thread and self.thread.is_alive())
 
     def snapshot(self):
         stats = dict(self.stats)
@@ -183,18 +192,32 @@ class TaskManager:
         self._restore()
 
     def _restore(self):
-        saved = self.settings.load().get("tasks") or []
+        loaded = self.settings.load()
+        saved = loaded.get("tasks") or []
+        def_lead = str(loaded.get("watcher_lead") or "-6")
+        def_interval = str(loaded.get("watcher_interval") or "0.05")
+        def_timeout = str(loaded.get("watcher_timeout") or "40")
         with self.lock:
             for item in saved[:MAX_TASKS]:
                 tid = str(item.get("id") or ("t%d" % (self.seq + 1)))
                 self._add(tid, str(item.get("name") or tid))
                 self.tasks[tid].profile_id = str(item.get("profile_id") or "")
+                self.tasks[tid].cfg.update({
+                    "lead": str(item.get("lead") or def_lead),
+                    "interval": str(item.get("interval") or def_interval),
+                    "timeout": str(item.get("timeout") or def_timeout),
+                })
                 try:
                     self.seq = max(self.seq, int(tid.lstrip("t") or 1))
                 except ValueError:
                     pass
             if "t1" not in self.tasks:
                 self._add("t1", "任务 1")
+                self.tasks["t1"].cfg.update({
+                    "lead": def_lead,
+                    "interval": def_interval,
+                    "timeout": def_timeout,
+                })
                 self.tasks.move_to_end("t1", last=False)
         self._persist_meta()
 
@@ -417,6 +440,26 @@ class TaskManager:
         return {"ok": True, "cfg": cfg}
 
     # ---------- 运行 ----------
+    def any_running(self):
+        with self.lock:
+            return any(t.running for t in self.tasks.values())
+
+    def running_tokens(self):
+        from ..core.endpoint import parse_form_url
+        tokens = set()
+        with self.lock:
+            for t in self.tasks.values():
+                if not t.running:
+                    continue
+                ep = getattr(t, "endpoint", None)
+                if ep is not None and getattr(ep, "token", ""):
+                    tokens.add(ep.token)
+                    continue
+                parsed = parse_form_url(t.cfg.get("link") or "")
+                if parsed:
+                    tokens.add(parsed[1])
+        return tokens
+
     def start(self, task_id, payload, prefetched_form=None, endpoint=None):
         t = self.get(task_id)
         if not t:
@@ -427,7 +470,9 @@ class TaskManager:
             return {"ok": False, "error": "该任务已在运行中"}
         cfg = RunConfig.from_mapping(payload)
         t.cfg = cfg.as_dict()
-        t.stop_event = threading.Event()
+        run_stop = threading.Event()
+        t.stop_event = run_stop
+        t._stopping = False
         t.provider = GuiInputProvider(
             lambda req: self.queue.put(("question", t.id, req)),
             auto_reply=cfg.auto_reply)
@@ -435,10 +480,11 @@ class TaskManager:
         ctx = TaskContext(
             t.id, t.config_store, cfg, sink=sink,
             provider=t.provider, endpoint=endpoint,
-            stop_event=t.stop_event,
+            stop_event=run_stop,
             prefetched_form=prefetched_form,
             extra_values=self.profile_values_for(t.id),
         )
+        t.endpoint = ctx.endpoint
         t.stats.update({"state": "starting", "phase": "正在启动", "attempt": 0,
                         "last": "", "countdown": None, "offset": None,
                         "submit_fields": 0, "waiting": False, "replies": 0})
@@ -450,22 +496,41 @@ class TaskManager:
         self.log(t.id, "info", "[平台] 启动「%s」：%s%s%s" %
                  (t.name, cfg.link, " --quick" if cfg.quick else "",
                   " --dry-run" if cfg.dry else ""))
+        self.queue.put(("state", t.id, dict(t.stats)))
         return {"ok": True, "task_id": t.id}
 
     def _worker(self, task, ctx):
         try:
             summary = run(ctx)
-            task.exit_code = 0 if summary.get("ok") else 1
-            task.attributes = summary.get("attributes", {})
+            if task.stop_event is ctx.stop_event:
+                task.exit_code = 0 if summary.get("ok") else 1
+                task.attributes = summary.get("attributes", {})
         except Exception as e:
-            task.exit_code = 2
-            self.log(task.id, "error", "[平台] 引擎异常：%s" % e)
+            if task.stop_event is ctx.stop_event:
+                task.exit_code = 2
+                self.log(task.id, "error", "[平台] 引擎异常：%s" % e)
+        finally:
+            if task.stop_event is ctx.stop_event:
+                task._stopping = False
 
     def stop(self, task_id):
         t = self.get(task_id)
-        if not t or not t.running:
+        alive = bool(t and t.thread and t.thread.is_alive())
+        if not t or (not t.running and not alive):
             return {"ok": False, "error": "当前没有运行中的脚本"}
+        t._stopping = True
         t.stop_event.set()
+        if t.provider is not None:
+            try:
+                t.provider.cancel_all()
+            except Exception:
+                pass
+        ep = getattr(t, "endpoint", None)
+        if ep is not None and hasattr(ep, "abort"):
+            try:
+                ep.abort()
+            except Exception:
+                pass
         t.stats.update({"state": "stopped", "phase": "已手动停止",
                         "waiting": False})
         self.log(t.id, "warn", "[平台] 已手动停止「%s」" % t.name)
@@ -473,11 +538,14 @@ class TaskManager:
         return {"ok": True}
 
     def stop_all(self):
+        stopped = 0
         for tid in list(self.tasks.keys()):
             try:
-                self.stop(tid)
+                if self.stop(tid).get("ok"):
+                    stopped += 1
             except Exception:
                 pass
+        return {"ok": True, "stopped": stopped}
 
     # ---------- 事件入队（供 GUI 刷新）----------
     def apply_event(self, kind, task_id, payload):

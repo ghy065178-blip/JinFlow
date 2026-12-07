@@ -190,6 +190,8 @@ def run(ctx):
         else:
             _emit_log(ctx, "正在获取表单结构：%s …" % form_url)
             info = ctx.endpoint.fetch_form()
+        if ctx.stop_event.is_set():
+            return _finish(ctx, "已手动停止", state="stopped", phase="已手动停止")
         if not info["ok"]:
             _emit_log(ctx, "⚠ 获取表单失败：%s" % info["error"])
             return _finish(ctx, info["error"])
@@ -281,15 +283,17 @@ def run(ctx):
 
         # ---- 5) 目标开放时间与冲刺参数（先判定是否需要等待，决定是否跳过 6 次校时）----
         form_epoch = open_dt.timestamp() if open_dt else None
+        lead, interval, rush_timeout = run.lead, run.interval, run.timeout
         if run.quick:
-            open_epoch = form_epoch
-            lead, interval, rush_timeout = (DEFAULT_LEAD_SECONDS,
-                                            DEFAULT_INTERVAL,
-                                            DEFAULT_RUSH_TIMEOUT)
+            if form_epoch is not None and run.time_mode == "3":
+                open_epoch = None
+            elif run.time_mode == "2" and run.manual_time:
+                open_epoch = _parse_manual_time(run.manual_time) or form_epoch
+            else:
+                open_epoch = form_epoch
             _emit_log(ctx, "[--quick] 冲刺参数：提前 %ss / 间隔 %ss / 时长 %ss" %
                       (lead, interval, rush_timeout))
         else:
-            lead, interval, rush_timeout = run.lead, run.interval, run.timeout
             if form_epoch is not None:
                 if run.time_mode == "2":
                     open_epoch = _parse_manual_time(run.manual_time)
@@ -325,7 +329,13 @@ def run(ctx):
             _emit_log(ctx, "⚡ 表单已开放（服务器偏差 %+.3fs）：跳过 6 次采样，直入冲刺！"
                       % offset)
         else:
-            offset = calibrate_clock(ctx.endpoint, log=lambda t: _emit_log(ctx, t))
+            offset = calibrate_clock(
+                ctx.endpoint,
+                log=lambda t: _emit_log(ctx, t),
+                stop_event=ctx.stop_event,
+            )
+        if ctx.stop_event.is_set():
+            return _finish(ctx, "已手动停止", state="stopped", phase="已手动停止")
         ctx.offset = offset
         _emit_state(ctx, offset=offset)
 
@@ -380,6 +390,8 @@ def run(ctx):
             fd = round(max(0.5, time.time() - open_epoch_local), 2)
             st, info_msg = submit_once(ctx.endpoint, ctx.endpoint.token,
                                        attributes, fd)
+            if ctx.stop_event.is_set():
+                return _finish(ctx, "已手动停止", state="stopped", phase="已手动停止")
             rel = (time.time() + offset - open_epoch) if open_epoch is not None else 0.0
             ts = now_beijing().strftime("%H:%M:%S.%f")[:-3]
 

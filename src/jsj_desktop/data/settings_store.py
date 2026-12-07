@@ -23,6 +23,9 @@ DEFAULTS = {
     "watcher_exclude_keywords": "",   # 排除关键词过滤（逗号分隔）
     "watcher_sync_profile": True,     # 缺项极速补填的新字段自动写回绑定档案
     "watcher_open_browser_on_captcha": True,  # 验证码表单自动用系统浏览器打开
+    "watcher_lead": "-6",             # 冲刺提前量（秒）
+    "watcher_interval": "0.05",       # 冲刺提交间隔（秒，控制冲刺速度）
+    "watcher_timeout": "40",          # 最长冲刺时长（秒）
 }
 
 

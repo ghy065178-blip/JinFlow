@@ -20,6 +20,13 @@ TARGET_CHOICES = (
     ("active", "仅当前选中的单个任务"),
 )
 
+SPEED_PRESETS = (
+    ("极速 0.02s", "0.02"),
+    ("高频 0.03s", "0.03"),
+    ("标准 0.05s", "0.05"),
+    ("稳健 0.10s", "0.10"),
+)
+
 
 def bring_window_to_front(win):
     """跨平台（Windows / macOS）将窗口唤醒并短暂置顶，方便在 QQ 界面复制后直接补填。"""
@@ -49,7 +56,7 @@ def _clear_cb_selection(widget):
 
 
 class WatcherDialog(tk.Toplevel):
-    """剪贴板极速监听配置与最近捕获历史窗口。"""
+    """剪贴板极速监听配置、冲刺速度调节、手动启停演练与最近捕获历史窗口。"""
 
     def __init__(self, parent, on_change=None, on_replay=None,
                  on_clear_dedup=None):
@@ -58,9 +65,9 @@ class WatcherDialog(tk.Toplevel):
         self.on_change = on_change
         self.on_replay = on_replay
         self.on_clear_dedup = on_clear_dedup
-        self.title("剪贴板极速监听 · QQ 群复制即抢")
-        self.geometry("720x650")
-        self.minsize(640, 560)
+        self.title("剪贴板极速监听 · 冲刺调速与秒级抢报")
+        self.geometry("760x740")
+        self.minsize(680, 620)
         self.configure(bg=PALETTE["bg"])
         self.transient(parent)
 
@@ -78,6 +85,7 @@ class WatcherDialog(tk.Toplevel):
         self._build()
         self.protocol("WM_DELETE_WINDOW", self._hide)
         self.load_from_settings()
+        self.sync_run_buttons()
 
     def retheme(self):
         self.configure(bg=PALETTE["bg"])
@@ -90,45 +98,97 @@ class WatcherDialog(tk.Toplevel):
         SpecularBar(self, height=2, bg_key="bg").pack(fill=X, padx=16, pady=(2, 0))
         head = ttk.Frame(self, style="Header.TFrame", padding=(14, 10))
         head.pack(fill=X, padx=16, pady=(8, 6))
-        ttk.Label(head, text="剪贴板极速监听 · QQ 群复制即抢",
+        ttk.Label(head, text="剪贴板极速监听 · 后台常驻秒级响应",
                   style="HeaderTitle.TLabel").pack(anchor="w")
         ttk.Label(
             head,
-            text="在 Windows / macOS 的 QQ 群里右键点「复制」链接或整段通知文本，"
-                 "后台 0.1 秒内单次预读表单并联动多任务开抢。",
-            style="HeaderMuted.TLabel", wraplength=660, justify=LEFT,
+            text="采用系统原生剪贴板中断 + 后台防休眠 + HTTPS 热连接池：即使软件长时间放在后台，"
+                 "在 QQ 群点「复制」也能毫秒级预读并按下方冲刺速度开抢。",
+            style="HeaderMuted.TLabel", wraplength=700, justify=LEFT,
         ).pack(anchor="w", pady=(4, 0))
 
-        core = ttk.LabelFrame(self, text="监听开关与联动策略", padding=12)
-        core.pack(fill=X, padx=16, pady=(4, 8))
+        # ---- 1) 监听开关与联动策略 ----
+        core = ttk.LabelFrame(self, text="监听开关与联动策略", padding=10)
+        core.pack(fill=X, padx=16, pady=(2, 6))
         core.columnconfigure(1, weight=1)
 
         ttk.Checkbutton(
             core,
-            text="开启剪贴板极速监听（自动忽略开启前剪贴板中已有的旧链接）",
+            text="开启剪贴板极速监听（后台防休眠常驻，忽略开启前旧剪贴板，新复制即刻触发）",
             variable=self.enabled_var,
             style="Card.TCheckbutton",
             command=self._save_and_notify,
-        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
 
         ttk.Label(core, text="捕获后动作", style="CardKey.TLabel", width=13).grid(
-            row=1, column=0, sticky="w", pady=4)
+            row=1, column=0, sticky="w", pady=3)
         self.action_cb = ttk.Combobox(
             core, textvariable=self.action_var, state="readonly",
             values=[label for _k, label in ACTION_CHOICES])
-        self.action_cb.grid(row=1, column=1, sticky="ew", pady=4)
+        self.action_cb.grid(row=1, column=1, sticky="ew", pady=3)
         self.action_cb.bind("<<ComboboxSelected>>", self._on_combo_changed)
 
         ttk.Label(core, text="目标任务范围", style="CardKey.TLabel", width=13).grid(
-            row=2, column=0, sticky="w", pady=4)
+            row=2, column=0, sticky="w", pady=3)
         self.target_cb = ttk.Combobox(
             core, textvariable=self.target_var, state="readonly",
             values=[label for _k, label in TARGET_CHOICES])
-        self.target_cb.grid(row=2, column=1, sticky="ew", pady=4)
+        self.target_cb.grid(row=2, column=1, sticky="ew", pady=3)
         self.target_cb.bind("<<ComboboxSelected>>", self._on_combo_changed)
 
-        adapt = ttk.LabelFrame(self, text="字段变化适配与防误触过滤", padding=12)
-        adapt.pack(fill=X, padx=16, pady=(0, 8))
+        # ---- 2) 冲刺参数（控制冲刺速度）+ 启动脚本 / 脚本演练 / 停止 ----
+        rush = ttk.LabelFrame(
+            self, text="冲刺参数与脚本启停控制（与主界面实时同步，可自由控制冲刺速度）",
+            padding=10,
+        )
+        rush.pack(fill=X, padx=16, pady=(0, 6))
+        param_row = ttk.Frame(rush, style="Card.TFrame")
+        param_row.pack(fill=X)
+        for col, (lbl, var) in enumerate((
+            ("提前量(秒)", self.parent.lead_var),
+            ("间隔(秒) · 越小越快", self.parent.interval_var),
+            ("时长(秒)", self.parent.timeout_var),
+        )):
+            param_row.columnconfigure(col, weight=1, uniform="w-rush")
+            cell = ttk.Frame(param_row, style="Card.TFrame")
+            cell.grid(row=0, column=col, sticky="ew",
+                      padx=(0 if col == 0 else 6, 0 if col == 2 else 6))
+            ttk.Label(cell, text=lbl, style="InsetKey.TLabel").pack(anchor="w")
+            ent = ttk.Entry(cell, textvariable=var, style="Param.TEntry")
+            ent.pack(fill=X, pady=(2, 0))
+            ent.bind("<FocusOut>", lambda _e: self._save_and_notify())
+
+        preset_row = ttk.Frame(rush, style="Card.TFrame")
+        preset_row.pack(fill=X, pady=(8, 6))
+        ttk.Label(preset_row, text="冲刺速度档位：",
+                  style="CardMuted.TLabel").pack(side=LEFT, padx=(0, 6))
+        for label, val in SPEED_PRESETS:
+            ttk.Button(
+                preset_row, text=label, style="Sm.TButton",
+                command=lambda v=val: self._apply_speed_preset(v),
+            ).pack(side=LEFT, padx=2)
+
+        ctrl_row = ttk.Frame(rush, style="Card.TFrame")
+        ctrl_row.pack(fill=X, pady=(4, 0))
+        ctrl_row.columnconfigure(0, weight=12)
+        ctrl_row.columnconfigure(1, weight=10)
+        ctrl_row.columnconfigure(2, weight=10)
+        self.btn_start = ttk.Button(
+            ctrl_row, text="启动脚本", style="Primary.TButton",
+            command=lambda: self.parent._start(False))
+        self.btn_start.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.btn_dry = ttk.Button(
+            ctrl_row, text="脚本演练",
+            command=lambda: self.parent._start(True))
+        self.btn_dry.grid(row=0, column=1, sticky="ew", padx=(0, 6))
+        self.btn_stop = ttk.Button(
+            ctrl_row, text="停止", style="Danger.TButton",
+            command=self.parent._stop_running_tasks)
+        self.btn_stop.grid(row=0, column=2, sticky="ew")
+
+        # ---- 3) 字段变化适配与防误触过滤 ----
+        adapt = ttk.LabelFrame(self, text="字段变化适配与防误触过滤", padding=10)
+        adapt.pack(fill=X, padx=16, pady=(0, 6))
         adapt.columnconfigure(1, weight=1)
 
         ttk.Checkbutton(
@@ -144,60 +204,56 @@ class WatcherDialog(tk.Toplevel):
             variable=self.sync_profile_var,
             style="Card.TCheckbutton",
             command=self._save_and_notify,
-        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(5, 0))
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
         ttk.Checkbutton(
             adapt,
             text="表单启用了验证码时，自动调用系统浏览器打开链接兜底",
             variable=self.open_browser_var,
             style="Card.TCheckbutton",
             command=self._save_and_notify,
-        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(5, 8))
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 6))
 
         ttk.Label(adapt, text="必须含关键词", style="CardKey.TLabel", width=13).grid(
-            row=3, column=0, sticky="w", pady=3)
+            row=3, column=0, sticky="w", pady=2)
         inc_entry = ttk.Entry(adapt, textvariable=self.include_kw_var)
-        inc_entry.grid(row=3, column=1, sticky="ew", pady=3)
+        inc_entry.grid(row=3, column=1, sticky="ew", pady=2)
         inc_entry.bind("<FocusOut>", lambda _e: self._save_and_notify())
 
         ttk.Label(adapt, text="排除关键词", style="CardKey.TLabel", width=13).grid(
-            row=4, column=0, sticky="w", pady=3)
+            row=4, column=0, sticky="w", pady=2)
         exc_entry = ttk.Entry(adapt, textvariable=self.exclude_kw_var)
-        exc_entry.grid(row=4, column=1, sticky="ew", pady=3)
+        exc_entry.grid(row=4, column=1, sticky="ew", pady=2)
         exc_entry.bind("<FocusOut>", lambda _e: self._save_and_notify())
 
         ttk.Label(adapt, text="自定义同义词", style="CardKey.TLabel", width=13).grid(
-            row=5, column=0, sticky="nw", pady=(5, 2))
+            row=5, column=0, sticky="nw", pady=(4, 2))
         alias_wrap = ttk.Frame(adapt, style="Card.TFrame")
-        alias_wrap.grid(row=5, column=1, sticky="ew", pady=(5, 2))
+        alias_wrap.grid(row=5, column=1, sticky="ew", pady=(4, 2))
         self.aliases_text = tk.Text(
-            alias_wrap, height=3, wrap="word",
+            alias_wrap, height=2, wrap="word",
             bg=PALETTE["input"], fg=PALETTE["text"],
             insertbackground=PALETTE["text"],
-            font=(font_family(), 9), relief="flat", padx=8, pady=5)
+            font=(font_family(), 9), relief="flat", padx=8, pady=4)
         self.aliases_text.pack(fill=X)
         self.aliases_text.bind("<FocusOut>", lambda _e: self._save_and_notify())
-        ttk.Label(
-            adapt,
-            text="提示：关键词用逗号分隔（空＝不限）；自定义同义词每行一组，如：电话=短号,联系电话",
-            style="CardHint.TLabel",
-        ).grid(row=6, column=1, sticky="w", pady=(2, 0))
 
-        hist = ttk.LabelFrame(self, text="本次会话捕获记录（同一链接自动防重）", padding=10)
-        hist.pack(fill=BOTH, expand=True, padx=16, pady=(0, 8))
+        # ---- 4) 本次会话捕获记录 ----
+        hist = ttk.LabelFrame(self, text="本次会话捕获记录", padding=8)
+        hist.pack(fill=BOTH, expand=True, padx=16, pady=(0, 6))
         cols = ("ts", "form", "result")
-        self.tree = ttk.Treeview(hist, columns=cols, show="headings", height=5)
+        self.tree = ttk.Treeview(hist, columns=cols, show="headings", height=4)
         self.tree.heading("ts", text="时间")
         self.tree.heading("form", text="表单 / 链接")
         self.tree.heading("result", text="分发状态")
         self.tree.column("ts", width=78, stretch=False, anchor="w")
-        self.tree.column("form", width=270, anchor="w")
-        self.tree.column("result", width=290, anchor="w")
+        self.tree.column("form", width=280, anchor="w")
+        self.tree.column("result", width=310, anchor="w")
         sb = ttk.Scrollbar(hist, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side=LEFT, fill=BOTH, expand=True)
         sb.pack(side=RIGHT, fill=Y, padx=(4, 0))
 
-        bar = ttk.Frame(self, padding=(16, 0, 16, 14))
+        bar = ttk.Frame(self, padding=(16, 0, 16, 12))
         bar.pack(fill=X)
         ttk.Button(bar, text="清空防重记录",
                    command=self._clear_dedup).pack(side=LEFT)
@@ -208,6 +264,22 @@ class WatcherDialog(tk.Toplevel):
         ttk.Button(bar, text="关闭", command=self._hide).pack(side=RIGHT)
         ttk.Button(bar, text="保存设置", style="Primary.TButton",
                    command=self._save_and_notify).pack(side=RIGHT, padx=8)
+
+    def _apply_speed_preset(self, interval_value):
+        self.parent.interval_var.set(str(interval_value))
+        self._save_and_notify()
+
+    def sync_run_buttons(self):
+        t = self.parent.manager.get(self.parent.active_task)
+        active_running = bool(t and t.running)
+        any_running = self.parent.manager.any_running()
+        try:
+            self.btn_start.configure(state="disabled" if active_running else "normal")
+            self.btn_dry.configure(state="disabled" if active_running else "normal")
+            self.btn_stop.configure(
+                state="normal" if (active_running or any_running) else "disabled")
+        except tk.TclError:
+            pass
 
     def _on_combo_changed(self, event):
         _clear_cb_selection(event.widget)
@@ -255,13 +327,16 @@ class WatcherDialog(tk.Toplevel):
             "watcher_include_keywords": self.include_kw_var.get().strip(),
             "watcher_exclude_keywords": self.exclude_kw_var.get().strip(),
             "watcher_custom_aliases": self.aliases_text.get("1.0", END).strip(),
+            "watcher_lead": self.parent.lead_var.get().strip() or "-6",
+            "watcher_interval": self.parent.interval_var.get().strip() or "0.05",
+            "watcher_timeout": self.parent.timeout_var.get().strip() or "40",
         }
 
     def _save_and_notify(self):
         data = self.parent.manager.settings.load()
         data.update(self.collect_settings())
         self.parent.manager.settings.save(data)
-        self.status_var.set("✓ 设置已保存")
+        self.status_var.set("✓ 设置与冲刺参数已保存")
         if callable(self.on_change):
             self.on_change(data)
 
@@ -282,7 +357,7 @@ class WatcherDialog(tk.Toplevel):
                 summary = str(item.get("error") or stage)
             self.tree.insert("", END, iid=str(idx),
                              values=(item.get("ts", ""), title, summary))
-        self.status_var.set(f"已防重记录：{seen_count} 个链接")
+        self.status_var.set(f"本次防抖记录：{seen_count} 个链接")
 
     def _clear_dedup(self):
         if callable(self.on_clear_dedup):
@@ -299,6 +374,7 @@ class WatcherDialog(tk.Toplevel):
 
     def show(self):
         self.load_from_settings()
+        self.sync_run_buttons()
         self.deiconify()
         self.lift()
 
@@ -330,9 +406,6 @@ class QuickFillDialog(tk.Toplevel):
 
         self.sync_profile_var = BooleanVar(value=bool(sync_profile_default))
         self.error_var = StringVar(value="")
-        # api -> {"field": f, "card": frame, "mode": "shared"|"per_task",
-        #         "shared_var": StringVar, "task_vars": {tid: StringVar},
-        #         "per_task_box": frame}
         self._controls = {}
 
         self._build()
@@ -369,7 +442,6 @@ class QuickFillDialog(tk.Toplevel):
         self.scroll = ScrollableFrame(self)
         self.scroll.pack(fill=BOTH, expand=True, padx=16, pady=(4, 6))
 
-        # 挑选需要在补填窗展示的字段：任一待补任务尚未拥有合法值（含可能被联动解锁的子字段）
         candidate_fields = self._collect_candidate_fields()
         first_focus = None
 
@@ -430,13 +502,11 @@ class QuickFillDialog(tk.Toplevel):
                 toggle_btn.configure(command=make_toggle())
                 toggle_btn.pack(side=RIGHT)
 
-            # 1) 公共统一输入控件
             w_shared = self._create_input_widget(shared_box, f, shared_var)
             w_shared.pack(fill=X)
             if first_focus is None and not split_default:
                 first_focus = w_shared
 
-            # 2) 按任务分别输入控件
             for r_i, task_item in enumerate(self.pending):
                 tid = task_item["task_id"]
                 t_label = task_item["task_name"]
@@ -458,7 +528,6 @@ class QuickFillDialog(tk.Toplevel):
                 per_task_box.pack(fill=X, pady=(6, 0))
             else:
                 shared_box.pack(fill=X, pady=(6, 0))
-                # 若其中某个任务已有旧值，用作统一框初始值
                 for tv in task_vars.values():
                     if tv.get().strip():
                         shared_var.set(tv.get().strip())
@@ -507,6 +576,10 @@ class QuickFillDialog(tk.Toplevel):
         btns.pack(fill=X)
         ttk.Button(btns, text="🌐 浏览器打开表单",
                    command=self._open_in_browser).pack(side=LEFT)
+        if self.parent.manager.any_running():
+            ttk.Button(btns, text="停止运行中任务", style="Danger.TButton",
+                       command=self.parent._stop_running_tasks).pack(
+                side=LEFT, padx=8)
         ttk.Button(btns, text="取消", command=self.destroy).pack(side=RIGHT)
         ttk.Button(
             btns, text="🚀 立即补齐并开抢 (Enter)",
@@ -515,7 +588,6 @@ class QuickFillDialog(tk.Toplevel):
         ).pack(side=RIGHT, padx=8)
 
     def _collect_candidate_fields(self):
-        """找出至少在一个待补任务中未就绪的字段（含后续可能被联动触发显隐的字段）。"""
         missing_apis = {
             f["api"]
             for item in self.pending
@@ -525,7 +597,6 @@ class QuickFillDialog(tk.Toplevel):
         for f in self.fields:
             api = f["api"]
             if api in missing_apis or api in self.rules:
-                # 若所有待补任务都已经合法拥有该字段且无需改动，则不必展示
                 all_have = all(
                     self._task_already_valid(f, item.get("chosen") or {})
                     for item in self.pending
