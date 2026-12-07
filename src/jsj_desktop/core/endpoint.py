@@ -8,6 +8,7 @@
 import http.client
 import json
 import re
+import select
 import ssl
 import threading
 import time
@@ -102,40 +103,38 @@ class Endpoint:
                     pass
 
     def abort(self):
-        """无锁强制中断当前正在阻塞读写的底层 Socket（供 GUI 停止按钮毫秒级打断请求）。"""
+        """无锁标记中断并通知底层 Socket，配合 select 轮询在全平台 40ms 内安全终止阻塞请求。"""
         self._aborted = True
         sock = self._active_sock
-        self._active_sock = None
         if sock is not None:
             try:
                 sock.shutdown(2)
             except Exception:
                 pass
-            # http.client 的 makefile("rb") 会递增 _io_refs，普通 sock.close() 会延迟关闭底层句柄；
-            # 调用 _real_close() 可在 Windows Winsock 与 macOS 下立即唤醒阻塞中的 recv/SSL_read。
-            real_close = getattr(sock, "_real_close", None)
-            if callable(real_close):
+
+    def _wait_readable_or_aborted(self, sock, timeout):
+        """等待 Socket 可读或收到停止信号；兼顾正常响应零延迟与 macOS XNU / Windows 毫秒级中断。"""
+        if sock is None:
+            return
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        while not self._aborted:
+            if hasattr(sock, "pending"):
                 try:
-                    real_close()
+                    if sock.pending() > 0:
+                        return
                 except Exception:
-                    pass
+                    return
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("timed out waiting for response")
             try:
-                sock.close()
-            except Exception:
-                pass
-        # 若锁当前未被工作线程占用则一并清理连接对象，绝不阻塞 GUI 主线程
-        if self._conn_lock.acquire(blocking=False):
-            try:
-                conn = self._conn
-                self._conn = None
-                self._conn_target = None
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-            finally:
-                self._conn_lock.release()
+                rlist, _, xlist = select.select(
+                    [sock], [], [sock], min(0.04, rem))
+                if rlist or xlist:
+                    return
+            except (OSError, ValueError):
+                return
+        raise OSError("AbortedByUser")
 
     def warm_up(self, timeout=4):
         """后台预握手并保活 TLS 连接，使捕获新链接瞬间无需等待 DNS + TCP + TLS 握手。"""
@@ -216,6 +215,7 @@ class Endpoint:
                     self._active_sock = getattr(conn, "sock", None)
                     conn.request("POST", path, body=body, headers=headers)
                     self._active_sock = getattr(conn, "sock", None)
+                    self._wait_readable_or_aborted(self._active_sock, timeout)
                     resp = conn.getresponse()
                     raw_bytes = resp.read()
                     self._last_used = time.monotonic()
