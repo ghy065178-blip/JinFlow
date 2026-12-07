@@ -14,6 +14,15 @@ DEFAULTS = {
     "auto_reply": True,
     "theme_mode": "system",     # dark / light / system
     "tasks": [],                 # 已创建任务的展示名与绑定的档案 id
+    "watcher_enabled": False,    # 剪贴板极速监听开关
+    "watcher_action": "auto_start",   # auto_start / fill_only / dry_run
+    "watcher_target": "all_idle",     # all_idle（全部空闲任务并行）/ active（当前任务）
+    "watcher_smart_match": True,      # 字段标签智能同义匹配
+    "watcher_custom_aliases": "",     # 自定义同义词映射（每行一组）
+    "watcher_include_keywords": "",   # 包含关键词过滤（逗号分隔，空=不过滤）
+    "watcher_exclude_keywords": "",   # 排除关键词过滤（逗号分隔）
+    "watcher_sync_profile": True,     # 缺项极速补填的新字段自动写回绑定档案
+    "watcher_open_browser_on_captcha": True,  # 验证码表单自动用系统浏览器打开
 }
 
 

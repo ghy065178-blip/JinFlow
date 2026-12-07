@@ -7,10 +7,10 @@
 """
 import re
 
-# 已发布的历史版本全部可直接升到 2.2.0
-LEGACY_VERSIONS = ("1.0.0", "1.0.1", "1.0.2", "1.0.3", "2.0.0", "2.1.0")
+# 已发布的历史版本全部可直接升到 2.3.0
+LEGACY_VERSIONS = ("1.0.0", "1.0.1", "1.0.2", "1.0.3", "2.0.0", "2.1.0", "2.2.0")
 MIN_UPGRADEABLE_VERSION = "1.0.0"
-UPGRADE_TARGET = "2.2.0"
+UPGRADE_TARGET = "2.3.0"
 
 
 def parse_version(text):

@@ -300,23 +300,61 @@ class TaskManager:
         if t:
             t.logs.clear()
 
-    # ---------- 表单结构（GUI 主动读取）----------
+    # ---------- 表单结构（GUI 主动读取 / 监听预拉取复用）----------
+    @staticmethod
+    def _format_form_data(info, form_url):
+        open_dt = info.get("open_dt")
+        if hasattr(open_dt, "strftime"):
+            open_time = open_dt.strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            open_time = str(info.get("open_time") or "")
+        return {
+            "ok": True,
+            "name": info.get("name", ""),
+            "status": info.get("status", ""),
+            "captcha": bool(info.get("captcha")),
+            "open_time": open_time,
+            "fields": info.get("fields", []),
+            "rules": info.get("rules", {}),
+            "form_url": form_url,
+            "open_dt": open_dt,
+            "server_offset": info.get("server_offset"),
+        }
+
+    def apply_prefetched_form(self, task_id, link, info):
+        """把预拉取成功的表单结构直接同步到指定任务，无需二次网络请求。"""
+        t = self.get(task_id)
+        if not t:
+            return {"ok": False, "error": "任务不存在"}
+        form_url = str(info.get("_form_url") or info.get("form_url") or link)
+        data = self._format_form_data(info, form_url)
+        t.form = {k: v for k, v in data.items() if k not in ("open_dt", "server_offset")}
+        t.stats.update({
+            "form_name": data["name"],
+            "form_status": data["status"],
+            "captcha": "启用" if data["captcha"] else "未启用",
+            "open_time": data["open_time"],
+            "fields": len(data["fields"]),
+        })
+        t.cfg["link"] = form_url
+        self.queue.put(("state", t.id, dict(t.stats)))
+        self.queue.put(("form", t.id, dict(t.form)))
+        return data
+
     def load_form(self, task_id, link):
         from ..core.endpoint import Endpoint
         t = self.get(task_id)
         ep = Endpoint()
-        if not ep.set_from_link(link):
-            return {"ok": False, "error": "链接格式无法识别，请粘贴完整 URL 或末尾 token"}
-        info = ep.fetch_form()
+        try:
+            if not ep.set_from_link(link):
+                return {"ok": False, "error": "链接格式无法识别，请粘贴完整 URL 或末尾 token"}
+            info = ep.fetch_form()
+        finally:
+            ep.close()
         if not info["ok"]:
             return info
-        open_dt = info.get("open_dt")
-        data = {"ok": True, "name": info["name"], "status": info["status"],
-                "captcha": info["captcha"],
-                "open_time": open_dt.strftime("%Y-%m-%d %H:%M:%S") if open_dt else "",
-                "fields": info["fields"], "rules": info["rules"],
-                "form_url": ep.form_url}
-        t.form = dict(data)
+        data = self._format_form_data(info, ep.form_url)
+        t.form = {k: v for k, v in data.items() if k not in ("open_dt", "server_offset")}
         t.stats.update({"form_name": data["name"], "form_status": data["status"],
                         "captcha": "启用" if data["captcha"] else "未启用",
                         "open_time": data["open_time"],
@@ -325,14 +363,67 @@ class TaskManager:
         self.log(task_id, "info", "[平台] 已读取表单「%s」，共 %d 个字段" %
                  (data["name"], len(data["fields"])))
         self.queue.put(("state", t.id, dict(t.stats)))
-        return data
+        return dict(t.form)
+
+    def effective_config(self, task_id):
+        """合并任务绑定档案与当前 报名信息.json，防止前次精简表单冲掉档案字段。"""
+        t = self.get(task_id)
+        if not t:
+            return {}
+        merged = {}
+        if t.profile_id:
+            prof = self.profiles.get(t.profile_id)
+            if prof and isinstance(prof.get("values"), dict):
+                for k, v in prof["values"].items():
+                    if v not in (None, "", []):
+                        merged[k] = v
+        raw_cfg = t.config_store.read()
+        for k, v in raw_cfg.items():
+            if k == "表单链接" or v not in (None, "", []):
+                merged[k] = v
+        return merged
+
+    def profile_values_for(self, task_id):
+        t = self.get(task_id)
+        if not t or not t.profile_id:
+            return {}
+        prof = self.profiles.get(t.profile_id)
+        if prof and isinstance(prof.get("values"), dict):
+            return dict(prof["values"])
+        return {}
+
+    def supplement_task_fields(self, task_id, link, field_values,
+                               sync_profile=False):
+        """向指定任务增量补充缺失字段并更新链接；可选同步写回绑定的个人档案。"""
+        t = self.get(task_id)
+        if not t:
+            return {"ok": False, "error": "任务不存在"}
+        current = self.effective_config(t.id)
+        values = {k: v for k, v in current.items() if k != "表单链接"}
+        for k, v in (field_values or {}).items():
+            if k != "表单链接" and v not in (None, "", []):
+                values[k] = v
+        target_link = str(link or current.get("表单链接") or "").strip()
+        cfg = t.config_store.write(target_link, values)
+        t.cfg["link"] = target_link
+        if sync_profile and t.profile_id:
+            prof = self.profiles.get(t.profile_id)
+            if prof:
+                prof_vals = dict(prof.get("values") or {})
+                for k, v in (field_values or {}).items():
+                    if k != "表单链接" and v not in (None, "", []):
+                        prof_vals[k] = v
+                self.profiles.update(t.profile_id, prof_vals)
+        return {"ok": True, "cfg": cfg}
 
     # ---------- 运行 ----------
-    def start(self, task_id, payload):
+    def start(self, task_id, payload, prefetched_form=None, endpoint=None):
         t = self.get(task_id)
         if not t:
             return {"ok": False, "error": "任务不存在"}
         if t.running:
+            if endpoint is not None and hasattr(endpoint, "close"):
+                endpoint.close()
             return {"ok": False, "error": "该任务已在运行中"}
         cfg = RunConfig.from_mapping(payload)
         t.cfg = cfg.as_dict()
@@ -341,8 +432,13 @@ class TaskManager:
             lambda req: self.queue.put(("question", t.id, req)),
             auto_reply=cfg.auto_reply)
         sink = QueueSink(self.queue, t.id)
-        ctx = TaskContext(t.id, t.config_store, cfg, sink=sink,
-                          provider=t.provider, stop_event=t.stop_event)
+        ctx = TaskContext(
+            t.id, t.config_store, cfg, sink=sink,
+            provider=t.provider, endpoint=endpoint,
+            stop_event=t.stop_event,
+            prefetched_form=prefetched_form,
+            extra_values=self.profile_values_for(t.id),
+        )
         t.stats.update({"state": "starting", "phase": "正在启动", "attempt": 0,
                         "last": "", "countdown": None, "offset": None,
                         "submit_fields": 0, "waiting": False, "replies": 0})
@@ -431,9 +527,10 @@ class TaskManager:
         t = self.get(task_id)
         return t.config_store.read() if t else {}
 
-    def preview_attributes(self, task_id, form=None):
+    def preview_attributes(self, task_id, form=None, smart_match=None,
+                           custom_aliases=None):
         """界面预览「本次将提交的信息」，与引擎用同一套函数。"""
-        from ..core.mapping import build_attributes, config_to_chosen
+        from ..core.mapping import build_attributes, match_config_to_chosen
         t = self.get(task_id)
         if not t:
             return {"ok": False, "error": "任务不存在"}
@@ -441,8 +538,15 @@ class TaskManager:
         fields = form.get("fields") or []
         if not fields:
             return {"ok": False, "error": "尚未读取表单结构"}
+        saved_settings = self.settings.load()
+        use_smart = (bool(saved_settings.get("watcher_smart_match", True))
+                     if smart_match is None else bool(smart_match))
+        aliases = (str(saved_settings.get("watcher_custom_aliases") or "")
+                   if custom_aliases is None else str(custom_aliases or ""))
         try:
-            chosen = config_to_chosen(t.config_store.read(), fields)
+            chosen, alias_hits = match_config_to_chosen(
+                self.effective_config(t.id), fields,
+                smart_match=use_smart, custom_aliases=aliases)
             fill_form(fields, form.get("rules") or {}, chosen, only_missing=True)
             attributes, display = build_attributes(
                 fields, form.get("rules") or {}, chosen)
@@ -450,4 +554,5 @@ class TaskManager:
             return {"ok": False, "error": str(e)}
         rows = [(f["label"], display[f["api"]], attributes[f["api"]])
                 for f in fields if f["api"] in attributes]
-        return {"ok": True, "rows": rows, "attributes": attributes}
+        return {"ok": True, "rows": rows, "attributes": attributes,
+                "alias_hits": alias_hits}

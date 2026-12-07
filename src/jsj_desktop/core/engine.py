@@ -18,7 +18,8 @@ from .constants import (CST, CONFIG_LINK_KEY, DEFAULT_INTERVAL,
                         now_beijing)
 from .endpoint import Endpoint
 from .mapping import (InputProvider, build_attributes, chosen_to_config,
-                      config_to_chosen, display_rows, fill_form)
+                      config_to_chosen, display_rows, fill_form,
+                      match_config_to_chosen)
 from .submit import calibrate_clock, submit_once
 
 _TIME_FORMATS = ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S",
@@ -64,7 +65,8 @@ class RunConfig:
 
     def __init__(self, link="", quick=False, dry=False, time_mode="1",
                  manual_time="", lead=None, interval=None, timeout=None,
-                 auto_reply=True, modify=False):
+                 auto_reply=True, modify=False, smart_match=True,
+                 custom_aliases="", skip_calibrate_when_open=True):
         self.link = str(link or "").strip()
         self.quick = bool(quick)
         self.dry = bool(dry)
@@ -75,6 +77,9 @@ class RunConfig:
         self.timeout = _as_float(timeout, DEFAULT_RUSH_TIMEOUT)
         self.auto_reply = bool(auto_reply)
         self.modify = bool(modify)
+        self.smart_match = bool(smart_match)
+        self.custom_aliases = str(custom_aliases or "")
+        self.skip_calibrate_when_open = bool(skip_calibrate_when_open)
 
     @classmethod
     def from_mapping(cls, data):
@@ -86,14 +91,17 @@ class RunConfig:
             interval=data.get("interval", DEFAULT_INTERVAL),
             timeout=data.get("timeout", DEFAULT_RUSH_TIMEOUT),
             auto_reply=data.get("auto_reply", True),
-            modify=data.get("modify", False))
+            modify=data.get("modify", False),
+            smart_match=data.get("smart_match", True),
+            custom_aliases=data.get("custom_aliases", ""),
+            skip_calibrate_when_open=data.get("skip_calibrate_when_open", True))
 
     def as_dict(self):
         return {"link": self.link, "quick": self.quick, "dry": self.dry,
                 "time_mode": self.time_mode, "manual_time": self.manual_time,
                 "lead": str(self.lead), "interval": str(self.interval),
                 "timeout": str(self.timeout), "auto_reply": self.auto_reply,
-                "modify": self.modify}
+                "modify": self.modify, "smart_match": self.smart_match}
 
 
 def _as_float(value, default):
@@ -117,7 +125,8 @@ class TaskContext:
     """引擎运行所需的全部依赖与运行态。"""
 
     def __init__(self, task_id, config_store, run, sink=None,
-                 provider=None, endpoint=None, stop_event=None):
+                 provider=None, endpoint=None, stop_event=None,
+                 prefetched_form=None, extra_values=None):
         self.task_id = task_id
         self.config_store = config_store
         self.run = run
@@ -125,6 +134,8 @@ class TaskContext:
         self.provider = provider or InputProvider()
         self.endpoint = endpoint or Endpoint()
         self.stop_event = stop_event or threading.Event()
+        self.prefetched_form = prefetched_form
+        self.extra_values = dict(extra_values or {})
         self.attributes = {}
         self.offset = 0.0
         self.success = False
@@ -138,6 +149,17 @@ def _emit_log(ctx, text, level=None):
 
 def _emit_state(ctx, **kwargs):
     ctx.sink.state(**kwargs)
+
+
+def _merge_profile_and_config(extra_values, cfg):
+    merged = {}
+    for k, v in (extra_values or {}).items():
+        if k != CONFIG_LINK_KEY and v not in (None, "", []):
+            merged[k] = v
+    for k, v in (cfg or {}).items():
+        if k == CONFIG_LINK_KEY or v not in (None, "", []):
+            merged[k] = v
+    return merged
 
 
 def run(ctx):
@@ -158,9 +180,16 @@ def run(ctx):
             _emit_log(ctx, "❌ 无法识别的链接：%s" % candidate)
             return _finish(ctx, "链接格式错误")
         form_url = ctx.endpoint.form_url
-        _emit_log(ctx, "正在获取表单结构：%s …" % form_url)
 
-        info = ctx.endpoint.fetch_form()
+        if (isinstance(ctx.prefetched_form, dict)
+                and ctx.prefetched_form.get("ok")
+                and (not ctx.prefetched_form.get("_form_url")
+                     or ctx.prefetched_form.get("_form_url") == form_url)):
+            info = dict(ctx.prefetched_form)
+            _emit_log(ctx, "⚡ 复用预读取表单结构：%s" % form_url)
+        else:
+            _emit_log(ctx, "正在获取表单结构：%s …" % form_url)
+            info = ctx.endpoint.fetch_form()
         if not info["ok"]:
             _emit_log(ctx, "⚠ 获取表单失败：%s" % info["error"])
             return _finish(ctx, info["error"])
@@ -189,8 +218,17 @@ def run(ctx):
             _emit_log(ctx, "❌ 该表单启用了验证码，纯接口提交无法通过，需改用浏览器方案。")
             return _finish(ctx, "验证码拦截", state="failed", phase="验证码拦截")
 
-        # ---- 2) 配置翻译 + 补填缺失项 ----
-        chosen = config_to_chosen(cfg, fields)
+        # ---- 2) 配置翻译（合并绑定档案兜底 + 可选智能同义匹配）+ 补填缺失项 ----
+        effective_cfg = _merge_profile_and_config(ctx.extra_values, cfg)
+        if run.smart_match:
+            chosen, alias_hits = match_config_to_chosen(
+                effective_cfg, fields, smart_match=True,
+                custom_aliases=run.custom_aliases)
+            for hit in alias_hits:
+                _emit_log(ctx, "🔗 智能字段匹配：【%s】← 自动套用档案【%s】"
+                          % (hit["form_label"], hit["source_key"]))
+        else:
+            chosen = config_to_chosen(effective_cfg, fields)
         try:
             fill_form(fields, rules, chosen, ctx.provider, only_missing=True)
         except ValueError as e:
@@ -241,12 +279,7 @@ def run(ctx):
                       json.dumps(attributes, ensure_ascii=False))
             return _finish(ctx, "演练完成", state="exited", phase="演练完成")
 
-        # ---- 5) 校时 ----
-        offset = calibrate_clock(ctx.endpoint, log=lambda t: _emit_log(ctx, t))
-        ctx.offset = offset
-        _emit_state(ctx, offset=offset)
-
-        # ---- 6) 目标开放时间与冲刺参数 ----
+        # ---- 5) 目标开放时间与冲刺参数（先判定是否需要等待，决定是否跳过 6 次校时）----
         form_epoch = open_dt.timestamp() if open_dt else None
         if run.quick:
             open_epoch = form_epoch
@@ -278,6 +311,23 @@ def run(ctx):
                 _emit_log(ctx, "✓ 目标：立即提交（不等待定时）")
             _emit_log(ctx, "✓ 本次参数：提前 %ss 开始，每 %ss 提交一次，最长冲 %ss" %
                       (lead, interval, rush_timeout))
+
+        # ---- 6) 校时（非倒计时或已进入冲刺窗口时免 6 次采样直冲）----
+        rough_offset = info.get("server_offset")
+        if open_epoch is None and run.skip_calibrate_when_open:
+            offset = float(rough_offset) if rough_offset is not None else 0.0
+            _emit_log(ctx, "⚡ 非倒计时/立即提交模式：跳过 6 次服务器校时，直入冲刺！")
+        elif (open_epoch is not None
+              and run.skip_calibrate_when_open
+              and rough_offset is not None
+              and (open_epoch - (time.time() + float(rough_offset))) <= lead):
+            offset = float(rough_offset)
+            _emit_log(ctx, "⚡ 表单已开放（服务器偏差 %+.3fs）：跳过 6 次采样，直入冲刺！"
+                      % offset)
+        else:
+            offset = calibrate_clock(ctx.endpoint, log=lambda t: _emit_log(ctx, t))
+        ctx.offset = offset
+        _emit_state(ctx, offset=offset)
 
         # ---- 7) 等待开放（心跳逻辑与旧版一致）----
         if open_epoch is None:
@@ -382,6 +432,13 @@ def run(ctx):
         import traceback
         _emit_log(ctx, "❌ 运行异常：%s\n%s" % (e, traceback.format_exc(limit=3)))
         return _finish(ctx, str(e), state="failed", phase="运行异常")
+    finally:
+        close_fn = getattr(ctx.endpoint, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
 
 
 def _finish(ctx, reason, state="exited", phase="已结束", attempt=None,

@@ -5,11 +5,16 @@
 （BASE_URL / TOKEN / GRAPHQL_URL）改为 Endpoint 实例属性，使多任务可以
 各自持有独立端点而逻辑完全一致。
 """
+import http.client
 import json
 import re
+import ssl
+import threading
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 
 from .constants import (CHECK_QUERY, CST, DEFAULT_BASE_URL, USER_AGENT)
 
@@ -34,17 +39,63 @@ def parse_form_url(text):
     return None
 
 
-class Endpoint:
-    """一次任务的表单端点。所有网络请求都经过 post_json，便于测试注入。"""
+def _origin_target(url):
+    parsed = urllib.parse.urlsplit(str(url or ""))
+    scheme = (parsed.scheme or "https").lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port or (443 if scheme == "https" else 80)
+    return scheme, host, port
 
-    def __init__(self, base_url=DEFAULT_BASE_URL, token=""):
+
+def _parse_http_date(date_str):
+    if not date_str:
+        return None
+    try:
+        return datetime.strptime(
+            date_str, "%a, %d %b %Y %H:%M:%S %Z"
+        ).replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+class Endpoint:
+    """一次任务的表单端点。所有网络请求都经过 post_json，便于测试注入。
+
+    直连无系统代理时自动启用 HTTP/1.1 Keep-Alive TLS 长连接复用，让
+    fetch_form 与后续高频 submit_once 共享同一条已握手的连接；检测到系统
+    HTTP/HTTPS 代理时自动回退 urllib 以保持代理兼容。
+    """
+
+    def __init__(self, base_url=DEFAULT_BASE_URL, token="", keep_alive=True):
+        self._conn = None
+        self._conn_target = None
+        self._ssl_ctx = None
+        self._conn_lock = threading.RLock()
+        self.keep_alive = bool(keep_alive)
+        self.reused_requests = 0
         self.setup(base_url, token)
 
     def setup(self, base_url, token):
+        new_target = _origin_target(base_url)
+        with self._conn_lock:
+            if self._conn is not None and self._conn_target != new_target:
+                self.close()
         self.base_url = base_url
         self.token = token
         self.form_url = f"{base_url}/f/{token}"
         self.graphql_url = f"{base_url}/graphql/f/{token}"
+
+    def close(self):
+        """主动关闭缓存的 Keep-Alive 连接。"""
+        with self._conn_lock:
+            conn = self._conn
+            self._conn = None
+            self._conn_target = None
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def set_from_link(self, text):
         parsed = parse_form_url(text)
@@ -53,18 +104,73 @@ class Endpoint:
         self.setup(parsed[0], parsed[1])
         return True
 
-    def post_json(self, payload, timeout=15):
-        """POST GraphQL，返回 (http_status, data_dict, server_date_str)。"""
-        body = json.dumps(payload).encode("utf-8")
+    def _has_proxy(self, scheme):
+        try:
+            proxies = urllib.request.getproxies() or {}
+        except Exception:
+            return False
+        return bool(proxies.get(scheme) or proxies.get("all"))
+
+    def _open_connection(self, scheme, host, port, timeout):
+        if scheme == "https":
+            if self._ssl_ctx is None:
+                self._ssl_ctx = ssl.create_default_context()
+            return http.client.HTTPSConnection(
+                host, port, timeout=timeout, context=self._ssl_ctx)
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def _post_keepalive(self, parsed, body, headers, timeout):
+        scheme = (parsed.scheme or "https").lower()
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if scheme == "https" else 80)
+        target = (scheme, host.lower(), port)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        with self._conn_lock:
+            for attempt in range(2):
+                reused = (self._conn is not None and self._conn_target == target)
+                conn = self._conn if reused else None
+                try:
+                    if conn is None:
+                        conn = self._open_connection(scheme, host, port, timeout)
+                        self._conn = conn
+                        self._conn_target = target
+                    else:
+                        conn.timeout = timeout
+                        if getattr(conn, "sock", None) is not None:
+                            conn.sock.settimeout(timeout)
+                    conn.request("POST", path, body=body, headers=headers)
+                    resp = conn.getresponse()
+                    raw_bytes = resp.read()
+                    status = resp.status
+                    date_hdr = resp.getheader("Date")
+                    if reused:
+                        self.reused_requests += 1
+                    if resp.will_close:
+                        self.close()
+                    raw = raw_bytes.decode("utf-8", "replace")
+                    try:
+                        return status, json.loads(raw), date_hdr
+                    except Exception as parse_err:
+                        if status >= 400:
+                            return status, {"_raw": raw}, date_hdr
+                        self.close()
+                        return -1, {"_network_error": repr(parse_err)}, None
+                except (http.client.HTTPException, OSError, ssl.SSLError) as err:
+                    self.close()
+                    if reused and attempt == 0:
+                        continue
+                    return -1, {"_network_error": repr(err)}, None
+                except Exception as err:
+                    self.close()
+                    return -1, {"_network_error": repr(err)}, None
+        return -1, {"_network_error": "Keep-Alive retry exhausted"}, None
+
+    def _post_urllib(self, body, headers, timeout):
         req = urllib.request.Request(
-            self.graphql_url, data=body, method="POST",
-            headers={
-                "User-Agent": USER_AGENT,
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "Origin": self.base_url,
-                "Referer": self.form_url,
-            },
+            self.graphql_url, data=body, method="POST", headers=headers,
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -79,19 +185,48 @@ class Endpoint:
         except Exception as e:
             return -1, {"_network_error": repr(e)}, None
 
+    def post_json(self, payload, timeout=15):
+        """POST GraphQL，返回 (http_status, data_dict, server_date_str)。"""
+        body = json.dumps(payload).encode("utf-8")
+        parsed = urllib.parse.urlsplit(self.graphql_url)
+        scheme = (parsed.scheme or "https").lower()
+        use_keepalive = (
+            self.keep_alive
+            and scheme in ("http", "https")
+            and bool(parsed.hostname)
+            and not self._has_proxy(scheme)
+        )
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Origin": self.base_url,
+            "Referer": self.form_url,
+            "Connection": "keep-alive" if use_keepalive else "close",
+        }
+        if use_keepalive:
+            return self._post_keepalive(parsed, body, headers, timeout)
+        return self._post_urllib(body, headers, timeout)
+
     def gql(self, query, variables=None, timeout=15):
         return self.post_json({"query": query, "variables": variables or {}}, timeout)
 
     def fetch_form(self):
         """拉取本次表单结构。
 
-        成功返回 dict(ok=True, fields, rules, name, status, captcha, open_dt)；
-        失败返回 dict(ok=False, error=说明)。字段/规则结构与旧版完全相同。
+        成功返回 dict(ok=True, fields, rules, name, status, captcha, open_dt,
+        server_offset)；失败返回 dict(ok=False, error=说明)。字段/规则结构与旧版完全相同。
         """
         result = {"ok": False, "error": "", "fields": [], "rules": {},
-                  "name": "", "status": "", "captcha": False, "open_dt": None}
+                  "name": "", "status": "", "captcha": False, "open_dt": None,
+                  "server_offset": None}
 
-        status, data, _ = self.gql(CHECK_QUERY, {"id": self.token})
+        t0 = time.time()
+        status, data, date_str = self.gql(CHECK_QUERY, {"id": self.token})
+        t1 = time.time()
+        srv_ts = _parse_http_date(date_str)
+        if srv_ts is not None:
+            result["server_offset"] = srv_ts - (t0 + (t1 - t0) / 2.0)
         if status == -1:
             result["error"] = f"网络请求失败：{data.get('_network_error', '')}"
             return result

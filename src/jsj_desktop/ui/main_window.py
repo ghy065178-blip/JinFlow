@@ -23,13 +23,16 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import (BOTH, END, LEFT, RIGHT, X, Y, BooleanVar, StringVar,
                      Tk, filedialog, messagebox, simpledialog, ttk)
+import webbrowser
 
 from .. import __app_name__, __release_revision__, __version__
 from ..core.constants import (CONFIG_LINK_KEY, CST, MAX_TASKS,
                               format_beijing_time, now_beijing)
+from ..core.mapping import match_config_to_chosen
 from ..core.rules import is_visible
 from ..data import paths as data_paths
 from ..tasks.manager import TaskManager
+from ..watcher import ClipboardTracker, WatcherCoordinator
 from .theme import (PALETTE, apply as apply_theme, detect_system_mode,
                     font_family, normalize_mode, refresh_tree)
 from .widgets import (LiquidDock, LogView, ScrollableFrame, SpecularBar,
@@ -83,6 +86,13 @@ class MainWindow(Tk):
         self._task_buttons_map = {}
         self._available_update = None
         self._manual_update_check = False
+        self.clipboard_tracker = ClipboardTracker()
+        self.watcher_coordinator = WatcherCoordinator(self.manager)
+        self._watcher_settings = dict(saved)
+        self._watcher_enabled = bool(saved.get("watcher_enabled", False))
+        self._last_clipboard_poll = 0.0
+        self.watcher_window = None
+        self.quick_fill_window = None
 
         self._build_menu()
         self._build_specular_top()
@@ -95,6 +105,9 @@ class MainWindow(Tk):
         self.mask_var.set(bool(saved.get("mask_logs", False)))
         self.autoscroll_var.set(bool(saved.get("auto_scroll", True)))
         self.update_var.set(bool(saved.get("check_update_on_startup", True)))
+        if self._watcher_enabled:
+            self._seed_clipboard_baseline()
+        self._sync_watcher_indicators()
         self._sync_dock_status()
         self.protocol("WM_DELETE_WINDOW", self.close)
         # 所有支持的桌面系统都合并窗口尺寸事件，避免原生重排与状态重绘互相抢占。
@@ -201,6 +214,9 @@ class MainWindow(Tk):
         task_menu.add_command(label="重命名当前任务", command=self._rename_task)
         task_menu.add_command(label="关闭当前任务", command=self._close_task)
         task_menu.add_separator()
+        task_menu.add_command(label="剪贴板极速监听设置…", command=self._show_watcher)
+        task_menu.add_command(label="开启 / 关闭剪贴板极速监听", command=self._toggle_watcher)
+        task_menu.add_separator()
         task_menu.add_command(label="预览提交数据…", command=self._preview)
         task_menu.add_command(label="停止全部任务", command=self._stop_all)
         menubar.add_cascade(label="任务", menu=task_menu)
@@ -267,6 +283,11 @@ class MainWindow(Tk):
 
         spacer = ttk.Frame(top, style="HeaderFill.TFrame")
         spacer.pack(side=LEFT, fill=X, expand=True)
+
+        self.watcher_toggle_btn = ttk.Button(
+            top, text="⚡ 极速监听：关", style="Sm.TButton",
+            cursor="hand2", command=self._toggle_watcher)
+        self.watcher_toggle_btn.pack(side=LEFT, padx=(0, 8))
 
         conn = ttk.Frame(top, style="Pill.TFrame", padding=(10, 5))
         conn.pack(side=LEFT, padx=(0, 8))
@@ -401,6 +422,7 @@ class MainWindow(Tk):
 
     def _build_dock(self):
         self.dock = LiquidDock(self, [
+            ("⚡", "极速监听", "teal_text", self._show_watcher),
             ("◈", "预览提交数据", "teal_text", self._preview),
             ("＋", "新建任务", "green", self._new_task),
             ("✓", "保存信息", "teal_text", lambda: self._save_config(False)),
@@ -414,7 +436,10 @@ class MainWindow(Tk):
         dock = self.__dict__.get("dock")
         if dock is not None:
             mask_on = bool(self.mask_var.get()) if hasattr(self, "mask_var") else False
-            dock.set_status("日志脱敏：%s · 本地原子存储保护" % ("开启" if mask_on else "关闭"))
+            watch_on = bool(getattr(self, "_watcher_enabled", False))
+            dock.set_status("剪贴板监听：%s · 日志脱敏：%s · 本地原子存储保护"
+                            % ("开启" if watch_on else "关闭",
+                               "开启" if mask_on else "关闭"))
 
     def _on_left_width_changed(self, width):
         wrap = max(240, int(width) - 42)
@@ -845,6 +870,9 @@ class MainWindow(Tk):
                     if not self._manual_update_check:
                         self._show_update_banner(payload)
                     continue
+                if kind == "watcher_result":
+                    self._handle_watcher_result(payload)
+                    continue
                 self.manager.apply_event(kind, tid, payload)
                 self._handle_event(kind, tid, payload)
         except queue.Empty:
@@ -861,6 +889,10 @@ class MainWindow(Tk):
                 self._render_task_tabs()
                 if self._tick_countdown():
                     self._render_state()
+        if (not transitioning and getattr(self, "_watcher_enabled", False) and
+                time.monotonic() - getattr(self, "_last_clipboard_poll", 0.0) >= 0.12):
+            self._last_clipboard_poll = time.monotonic()
+            self._poll_clipboard()
         if (not transitioning and self.theme_mode == "system" and
                 time.monotonic() - self._last_theme_probe >= 2.0):
             self._last_theme_probe = time.monotonic()
@@ -1088,7 +1120,7 @@ class MainWindow(Tk):
 
     def _init_task(self, replay=False):
         t = self.manager.get(self.active_task)
-        self.cfg = self.manager.read_config(t.id)
+        self.cfg = self.manager.effective_config(t.id)
         u = self.task_ui.get(t.id)
         if u:
             self._apply_ui(u)
@@ -1267,6 +1299,7 @@ class MainWindow(Tk):
         if result.get("ok"):
             t = self.manager.get(self.active_task)
             self.form = dict(t.form)
+            self.cfg = self.manager.effective_config(t.id)
             self._render_form_info()
             self._render_fields()
             self._toast("已读取表单：%s" % result.get("name", ""), "ok")
@@ -1420,9 +1453,16 @@ class MainWindow(Tk):
             self.left_scroll._on_configure(None)
 
     def _load_values(self):
+        w_cfg = getattr(self, "_watcher_settings", {}) or {}
+        use_smart = bool(w_cfg.get("watcher_smart_match", True))
+        aliases = str(w_cfg.get("watcher_custom_aliases") or "")
         for api, item in self.field_widgets.items():
             f = item["field"]
             v = self.cfg.get(f["label"])
+            if v is None and use_smart and self.cfg:
+                matched, _hits = match_config_to_chosen(
+                    self.cfg, [f], smart_match=True, custom_aliases=aliases)
+                v = matched.get(f["api"])
             if v is None:
                 item["var"].set("")
                 self._clear_combobox_selection(item["widget"])
@@ -1477,7 +1517,7 @@ class MainWindow(Tk):
         return r["ok"]
 
     def _reload_config(self):
-        self.cfg = self.manager.read_config(self.active_task)
+        self.cfg = self.manager.effective_config(self.active_task)
         self._load_values()
         self._toast("已重新载入报名信息.json")
 
@@ -1507,6 +1547,7 @@ class MainWindow(Tk):
                 self._toast("报名信息有误，已取消启动：" + check["error"], "err")
                 return
             self._render_preview(check)
+        w_cfg = getattr(self, "_watcher_settings", {}) or {}
         payload = {
             "link": self.link_var.get().strip(),
             "quick": self.quick_var.get(), "dry": dry,
@@ -1517,6 +1558,8 @@ class MainWindow(Tk):
             "timeout": self.timeout_var.get().strip(),
             "auto_reply": self.auto_reply_var.get(),
             "modify": self.modify_var.get(),
+            "smart_match": bool(w_cfg.get("watcher_smart_match", True)),
+            "custom_aliases": str(w_cfg.get("watcher_custom_aliases") or ""),
         }
         r = self.manager.start(self.active_task, payload)
         if r["ok"]:
@@ -1855,7 +1898,9 @@ class MainWindow(Tk):
         if hasattr(self, "log_view"):
             self.log_view.retheme()
             self._render_state()
-        for window_name in ("preview_window", "settings_window", "update_window"):
+        for window_name in ("preview_window", "settings_window",
+                            "update_window", "watcher_window",
+                            "quick_fill_window"):
             window = getattr(self, window_name, None)
             try:
                 if window is not None and window.winfo_exists():
@@ -1917,7 +1962,274 @@ class MainWindow(Tk):
             "2) 在左侧「报名信息」填写或切换档案，点「保存信息」；\n"
             "3) 确认开放时间来源与冲刺参数，先用「演练自检」验证；\n"
             "4) 点「启动脚本」，在右侧「实时终端」观察等待、冲刺与结果；\n"
-            "5) 多人报名用顶部「+ 新建任务」，每个任务独立配置与时间，最多 8 个。"))
+            "5) 多人报名用顶部「+ 新建任务」，每个任务独立配置与时间，最多 8 个；\n"
+            "6) 开启顶栏或底部「⚡ 极速监听」后，在 QQ 群点一下复制链接即可自动预读并并行开抢。"))
+
+    # -------------------- 剪贴板极速监听 --------------------
+    def _sync_watcher_indicators(self):
+        btn = getattr(self, "watcher_toggle_btn", None)
+        if btn is not None:
+            try:
+                if self._watcher_enabled:
+                    btn.configure(text="⚡ 极速监听中", style="SmPrimary.TButton")
+                else:
+                    btn.configure(text="⚡ 极速监听：关", style="Sm.TButton")
+            except tk.TclError:
+                pass
+        self._sync_dock_status()
+
+    def _read_clipboard_safe(self):
+        try:
+            return str(self.clipboard_get())
+        except tk.TclError:
+            return None
+
+    def _seed_clipboard_baseline(self):
+        cur = self._read_clipboard_safe()
+        self.clipboard_tracker.seed(cur if cur is not None else "")
+
+    def _toggle_watcher(self):
+        data = self.manager.settings.load()
+        new_state = not bool(self._watcher_enabled)
+        data["watcher_enabled"] = new_state
+        self.manager.settings.save(data)
+        self._on_watcher_settings_changed(data, announce=True)
+
+    def _on_watcher_settings_changed(self, data, announce=False):
+        was_enabled = bool(self._watcher_enabled)
+        self._watcher_settings = dict(data or {})
+        self._watcher_enabled = bool(self._watcher_settings.get("watcher_enabled", False))
+        if self._watcher_enabled and not was_enabled:
+            self._seed_clipboard_baseline()
+        self._sync_watcher_indicators()
+        win = getattr(self, "watcher_window", None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.load_from_settings()
+            except tk.TclError:
+                pass
+        if announce:
+            if self._watcher_enabled:
+                self._toast("⚡ 已开启剪贴板极速监听：在 QQ 群复制链接即可自动开抢", "ok")
+            else:
+                self._toast("剪贴板极速监听已关闭", "warn")
+
+    def _show_watcher(self):
+        try:
+            from .watcher_dialog import WatcherDialog
+            win = getattr(self, "watcher_window", None)
+            if win is not None and win.winfo_exists():
+                win.refresh_history(
+                    self.watcher_coordinator.list_history(),
+                    self.clipboard_tracker.seen_count,
+                )
+                win.show()
+            else:
+                self.watcher_window = WatcherDialog(
+                    self,
+                    on_change=self._on_watcher_settings_changed,
+                    on_replay=self._on_watcher_replay,
+                    on_clear_dedup=self._on_watcher_clear_dedup,
+                )
+                self.watcher_window.refresh_history(
+                    self.watcher_coordinator.list_history(),
+                    self.clipboard_tracker.seen_count,
+                )
+        except Exception as e:
+            self._toast("无法打开监听设置：%s" % e, "err")
+
+    def _on_watcher_clear_dedup(self):
+        cur = self._read_clipboard_safe()
+        self.clipboard_tracker.clear_seen(
+            current_text=cur if cur is not None else "")
+        win = getattr(self, "watcher_window", None)
+        if win is not None and win.winfo_exists():
+            win.refresh_history(
+                self.watcher_coordinator.list_history(),
+                self.clipboard_tracker.seen_count,
+            )
+        self._toast("已清空防重缓存，再次复制同一链接将重新触发", "ok")
+
+    def _on_watcher_replay(self, item):
+        base_url = str(item.get("base_url") or "")
+        token = str(item.get("token") or "")
+        form_url = str(item.get("form_url") or "")
+        if not (base_url and token and form_url):
+            self._toast("该记录缺少有效链接，无法重新触发", "err")
+            return
+        self._trigger_captured_link(base_url, token, form_url)
+
+    def _poll_clipboard(self):
+        raw = self._read_clipboard_safe()
+        if raw is None:
+            return
+        w_cfg = getattr(self, "_watcher_settings", {}) or {}
+        events = self.clipboard_tracker.poll_text(
+            raw,
+            include_keywords=w_cfg.get("watcher_include_keywords", ""),
+            exclude_keywords=w_cfg.get("watcher_exclude_keywords", ""),
+        )
+        for ev in events:
+            if not ev.get("accepted"):
+                self.manager.log(
+                    self.active_task, "info",
+                    "[极速监听] 忽略剪贴板链接 %s：%s"
+                    % (ev.get("form_url", ""), ev.get("reason", "")))
+                continue
+            self._trigger_captured_link(
+                ev["base_url"], ev["token"], ev["form_url"])
+
+    def _collect_all_task_payloads(self):
+        self._save_ui()
+        out = {}
+        for item in self.manager.list():
+            tid = item["id"]
+            ui_saved = self.task_ui.get(tid)
+            if ui_saved:
+                out[tid] = {
+                    "quick": bool(ui_saved.get("quick")),
+                    "time_mode": str(ui_saved.get("time_mode", "1")),
+                    "manual_time": str(ui_saved.get("manual_time", "")),
+                    "lead": str(ui_saved.get("lead", "-6")),
+                    "interval": str(ui_saved.get("interval", "0.05")),
+                    "timeout": str(ui_saved.get("timeout", "40")),
+                    "auto_reply": True,
+                }
+            else:
+                t = self.manager.get(tid)
+                out[tid] = dict(t.cfg) if t else {}
+        return out
+
+    def _trigger_captured_link(self, base_url, token, form_url):
+        w_cfg = dict(getattr(self, "_watcher_settings", {}) or {})
+        options = {
+            "action": w_cfg.get("watcher_action", "auto_start"),
+            "target": w_cfg.get("watcher_target", "all_idle"),
+            "active_task": self.active_task,
+            "smart_match": bool(w_cfg.get("watcher_smart_match", True)),
+            "custom_aliases": str(w_cfg.get("watcher_custom_aliases") or ""),
+            "open_browser_on_captcha": bool(
+                w_cfg.get("watcher_open_browser_on_captcha", True)),
+        }
+        payloads = self._collect_all_task_payloads()
+        self._toast("⚡ 捕获群链接，正在单次预读并联动分发：%s" % form_url)
+        self.watcher_coordinator.dispatch_async(
+            base_url, token, form_url,
+            options=options, task_payloads=payloads,
+        )
+
+    def _handle_watcher_result(self, result):
+        # 同步各被更新任务的 UI 缓存及当前任务视图
+        target_tasks = set(result.get("target_tasks") or [])
+        form_url = str(result.get("form_url") or "")
+        for tid in target_tasks:
+            t_obj = self.manager.get(tid)
+            if not t_obj:
+                continue
+            cached = self.task_ui.get(tid)
+            if cached is not None:
+                cached["link"] = form_url
+                if t_obj.form.get("ok"):
+                    cached["form"] = dict(t_obj.form)
+                cached["cfg"] = self.manager.effective_config(tid)
+        if self.active_task in target_tasks:
+            t_cur = self.manager.get(self.active_task)
+            if t_cur:
+                self.link_var.set(form_url or self.link_var.get())
+                if t_cur.form.get("ok"):
+                    self.form = dict(t_cur.form)
+                self.cfg = self.manager.effective_config(t_cur.id)
+                self._render_form_info()
+                self._render_fields()
+        self._render_task_tabs()
+        self._render_state()
+
+        win = getattr(self, "watcher_window", None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.refresh_history(
+                        self.watcher_coordinator.list_history(),
+                        self.clipboard_tracker.seen_count,
+                    )
+            except tk.TclError:
+                pass
+
+        stage = result.get("stage", "")
+        if stage == "captcha":
+            self._toast("该表单启用了验证码，纯接口不可用！" + (
+                "已自动打开浏览器填写" if result.get("open_browser") else ""), "err")
+            if result.get("open_browser") and form_url:
+                try:
+                    webbrowser.open(form_url)
+                except Exception:
+                    pass
+            return
+
+        if stage in ("no_idle_task", "fetch_failed"):
+            self._toast("极速监听未启动：%s" % result.get("error", ""), "warn")
+            return
+
+        if stage == "filled_only":
+            from .watcher_dialog import bring_window_to_front
+            bring_window_to_front(self)
+            self._toast(
+                "⚡ 已自动填入并预读表单「%s」（%d 个任务）"
+                % (result.get("form_name", ""), len(target_tasks)), "ok")
+            return
+
+        if stage == "dispatched":
+            started = result.get("started_tasks") or []
+            pending = result.get("pending_tasks") or []
+            unsupported = result.get("unsupported_tasks") or []
+            if pending:
+                self._open_quick_fill_dialog(result)
+            elif started:
+                mode_txt = "演练" if result.get("dry") else "并行开抢"
+                self._toast(
+                    "🚀 极速监听已%s（%d 个任务，预读 %.0fms）"
+                    % (mode_txt, len(started), result.get("fetch_ms") or 0),
+                    "ok")
+            elif unsupported:
+                self._toast("表单含暂不支持自动填写的复杂字段，请用浏览器打开", "err")
+
+    def _open_quick_fill_dialog(self, result):
+        from .watcher_dialog import QuickFillDialog
+        prev = getattr(self, "quick_fill_window", None)
+        if prev is not None:
+            try:
+                if prev.winfo_exists():
+                    prev.destroy()
+            except tk.TclError:
+                pass
+        sync_def = bool((getattr(self, "_watcher_settings", {}) or {})
+                        .get("watcher_sync_profile", True))
+        self.quick_fill_window = QuickFillDialog(
+            self,
+            result,
+            sync_profile_default=sync_def,
+            on_submit=self._on_quick_fill_submit,
+        )
+
+    def _on_quick_fill_submit(self, capture_result, per_task_values,
+                              sync_profile):
+        res = self.watcher_coordinator.complete_pending_tasks(
+            capture_result, per_task_values, sync_profile=sync_profile)
+        if not res.get("ok"):
+            return res
+        # 刷新当前任务的报名字段回显与档案列表
+        t_cur = self.manager.get(self.active_task)
+        if t_cur:
+            self.cfg = self.manager.effective_config(t_cur.id)
+            self._load_profiles()
+            self._load_values()
+        self._render_task_tabs()
+        self._render_state()
+        self._toast(
+            "🚀 补填完成，已立即启动 %d 个任务开抢！"
+            % len(res.get("started_tasks") or []), "ok")
+        return res
 
     def _show_privacy(self):
         messagebox.showinfo("隐私与数据安全", (
