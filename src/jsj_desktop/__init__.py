@@ -7,10 +7,10 @@
 
 import os
 
-_PRODUCT_VERSION = "2.3.0"
+_PRODUCT_VERSION = "2.3.1"
 __version__ = os.environ.get("JSJ_RUNTIME_VERSION", "").strip() or _PRODUCT_VERSION
-# 发布标签与界面使用产品版本 2.3.0，修订 1 供已安装初版 2.3.0 的客户端一键原位覆盖升级。
-__release_revision__ = 1
+# 发布标签与界面使用产品版本，2.3.1 从零计发布修订。
+__release_revision__ = 0
 # 用户可见产品名称。__app_id__ 保留旧值，确保升级不会改变既有用户数据目录。
 __app_name__ = "JinFlow"
 __app_id__ = "JinshujuDesktop"

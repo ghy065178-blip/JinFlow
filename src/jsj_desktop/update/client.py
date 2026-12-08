@@ -10,6 +10,7 @@ import json
 import os
 import ssl
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -63,8 +64,17 @@ def _request(url):
     return urllib.request.Request(url, headers={
         "User-Agent": USER_AGENT,
         "Accept": "application/json, application/octet-stream, */*",
-        "Cache-Control": "no-cache",
+        "Cache-Control": "no-cache, no-store, max-age=0",
+        "Pragma": "no-cache",
     })
+
+
+def _cache_bust_url(url):
+    text = str(url or "")
+    if not text.lower().startswith(("http://", "https://")):
+        return text
+    sep = "&" if "?" in text else "?"
+    return "%s%s_ts=%d" % (text, sep, int(time.time()))
 
 
 def _network_error(url, exc):
@@ -328,6 +338,36 @@ def resolve_checksum(info, asset, fetcher=None, timeout=DEFAULT_TIMEOUT):
     except UpdateError:
         remote = ""   # 清单自带哈希时仍可继续，否则下面会明确报错
     if remote and declared and remote != declared:
+        # 若线上发生同标签覆盖导致 CDN/代理缓存旧清单与新 SHA256SUMS.txt 短暂错位，
+        # 自动带防缓存时间戳重拉一次清单与校验和进行二次核对。
+        if fetcher is None:
+            try:
+                fresh_sums_raw = http_get(
+                    _cache_bust_url(mf.checksums_url(info.manifest)),
+                    timeout=timeout)
+                fresh_sums_txt = (
+                    fresh_sums_raw.decode("utf-8-sig")
+                    if isinstance(fresh_sums_raw, (bytes, bytearray))
+                    else str(fresh_sums_raw))
+                fresh_remote = parse_checksums(fresh_sums_txt).get(
+                    asset["name"], "").lower()
+                fresh_mf_raw = http_get(
+                    _cache_bust_url(mf.asset_url(info.manifest, "latest.json")),
+                    timeout=timeout)
+                fresh_mf_data = mf.validate_manifest(json.loads(
+                    fresh_mf_raw.decode("utf-8-sig")
+                    if isinstance(fresh_mf_raw, (bytes, bytearray))
+                    else str(fresh_mf_raw)))
+                fresh_asset = mf.select_asset(
+                    fresh_mf_data,
+                    mf.platform_target(),
+                    asset.get("kind") or "zip",
+                )
+                fresh_declared = str(fresh_asset.get("sha256") or "").strip().lower()
+                if fresh_remote and fresh_declared and fresh_remote == fresh_declared:
+                    return {"sha256": fresh_remote, "source": "SHA256SUMS.txt"}
+            except Exception:
+                pass
         raise ChecksumError(
             "清单与 SHA256SUMS.txt 中 %s 的校验和不一致，已取消安装。"
             % asset["name"],

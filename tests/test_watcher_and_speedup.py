@@ -626,6 +626,116 @@ class WatcherGuiIntegrationTest(unittest.TestCase):
             self.assertEqual(win.interval_var.get(), "0.03")
             self.assertEqual(win.manager.settings.load()["watcher_interval"], "0.03")
 
+    def test_watcher_enabled_at_startup_preserves_saved_personal_info_and_link(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+                os.environ, {"JSJ_DATA_DIR": tmp}):
+            root = Path(tmp)
+            # 模拟旧版本已保存好个人档案、报名信息、表单链接，并且开启了极速监听
+            (root / "settings.json").write_text(
+                json.dumps({
+                    "theme_mode": "dark",
+                    "check_update_on_startup": False,
+                    "watcher_enabled": True,
+                    "tasks": [{"id": "t1", "name": "任务 1", "profile_id": "p1"}],
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            (root / "profiles.json").write_text(
+                json.dumps({
+                    "active": "p1",
+                    "profiles": [{
+                        "id": "p1",
+                        "name": "旧版档案",
+                        "values": {
+                            "姓名": "<旧版姓名占位>",
+                            "学号": "<旧版学号占位>",
+                            "电话": "<旧版电话占位>",
+                        },
+                    }],
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            t1_dir = root / "tasks" / "t1"
+            t1_dir.mkdir(parents=True, exist_ok=True)
+            (t1_dir / "报名信息.json").write_text(
+                json.dumps({
+                    "表单链接": "https://jsj.top/f/EXAMPLE",
+                    "姓名": "<旧版姓名占位>",
+                    "学号": "<旧版学号占位>",
+                    "电话": "<旧版电话占位>",
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            try:
+                win = MainWindow(data_dir=root)
+            except tk.TclError as exc:
+                if "display" in str(exc).lower():
+                    self.skipTest(str(exc))
+                raise
+            self.addCleanup(gc.collect)
+            self.addCleanup(win.destroy)
+            win.withdraw()
+
+            # 启动时即便 watcher_enabled=True，已保存的个人资料与表单链接绝不能被清空！
+            self.assertEqual(win.link_var.get(), "https://jsj.top/f/EXAMPLE")
+            self.assertEqual(win.cfg.get("姓名"), "<旧版姓名占位>")
+            self.assertEqual(win.cfg.get("学号"), "<旧版学号占位>")
+            self.assertEqual(win.cfg.get("电话"), "<旧版电话占位>")
+            self.assertEqual(win._selected_profile_id(), "p1")
+            self.assertEqual(len(win.profiles_lib["profiles"]), 1)
+
+            # 即使在字段控件为空时触发静默保存，也不得清空磁盘上已保存的个人资料
+            win.field_widgets.clear()
+            self.assertTrue(win._save_config(silent=True))
+            on_disk = json.loads((t1_dir / "报名信息.json").read_text(encoding="utf-8"))
+            self.assertEqual(on_disk.get("姓名"), "<旧版姓名占位>")
+            self.assertEqual(on_disk.get("学号"), "<旧版学号占位>")
+
+    def test_empty_config_auto_recovers_from_backup_and_active_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            q = queue.Queue()
+            t1_dir = root / "tasks" / "t1"
+            t1_dir.mkdir(parents=True, exist_ok=True)
+            # 模拟曾受初版 2.3.0 影响的场景：报名信息.json 被写成空壳，但 backup.json 与 profiles.json 仍在
+            (t1_dir / "报名信息.json").write_text(
+                json.dumps({"表单链接": ""}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            (t1_dir / "报名信息.backup.json").write_text(
+                json.dumps({
+                    "表单链接": "https://jsj.top/f/EXAMPLE",
+                    "姓名": "<备份姓名占位>",
+                    "学号": "<备份学号占位>",
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            (root / "profiles.json").write_text(
+                json.dumps({
+                    "active": "p1",
+                    "profiles": [{
+                        "id": "p1",
+                        "name": "旧版档案",
+                        "values": {"电话": "<档案电话占位>"},
+                    }],
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            mgr = TaskManager(q, data_dir=root)
+            try:
+                eff = mgr.effective_config("t1")
+                self.assertEqual(eff.get("表单链接"), "https://jsj.top/f/EXAMPLE")
+                self.assertEqual(eff.get("姓名"), "<备份姓名占位>")
+                self.assertEqual(eff.get("学号"), "<备份学号占位>")
+                self.assertEqual(eff.get("电话"), "<档案电话占位>")
+
+                # 再次写入空配置时，非空备份文件不得被空文件覆盖破坏
+                mgr.get("t1").config_store.write("", {})
+                backup_after = mgr.get("t1").config_store.read_backup()
+                self.assertEqual(backup_after.get("姓名"), "<备份姓名占位>")
+            finally:
+                mgr.stop_all()
+
 
 class NativeClipboardAndInstantStopTest(unittest.TestCase):
     def test_zero_width_chars_and_sequence_based_recopy_response(self):

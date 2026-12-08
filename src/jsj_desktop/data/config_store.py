@@ -29,7 +29,22 @@ class ConfigStore:
                 data = json.load(fp)
             return data if isinstance(data, dict) else {}
         except Exception:
+            return self.read_backup()
+
+    def read_backup(self):
+        try:
+            with open(self.backup_path, "r", encoding="utf-8") as fp:
+                data = json.load(fp)
+            return data if isinstance(data, dict) else {}
+        except Exception:
             return {}
+
+    @staticmethod
+    def _has_field_values(cfg):
+        return isinstance(cfg, dict) and any(
+            k != CONFIG_LINK_KEY and v not in (None, "", [])
+            for k, v in cfg.items()
+        )
 
     def write(self, link, values):
         """按本次表单字段重建配置；空值不写入；返回新的 cfg。"""
@@ -39,9 +54,18 @@ class ConfigStore:
                 continue
             cfg[str(k)] = v
         with _LOCK:
+            tmp = None
             try:
                 if self.path.exists():
-                    shutil.copy2(self.path, self.backup_path)
+                    prev = {}
+                    try:
+                        with open(self.path, "r", encoding="utf-8") as fp:
+                            prev = json.load(fp)
+                    except Exception:
+                        prev = {}
+                    # 防止空配置覆写掉含有效个人信息的历史备份
+                    if self._has_field_values(prev) or not self.backup_path.exists():
+                        shutil.copy2(self.path, self.backup_path)
                 tmp = self.path.with_name(
                     self.path.name + ".tmp-" + uuid.uuid4().hex[:8])
                 with open(tmp, "w", encoding="utf-8") as fp:

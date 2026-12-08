@@ -32,16 +32,17 @@ class ProfileStore:
 
     # ---------- 读写 ----------
     def load(self):
-        try:
-            with open(self.path, "r", encoding="utf-8") as fp:
-                data = json.load(fp)
-            if isinstance(data, dict) and isinstance(data.get("profiles"), list):
-                profiles = [p for p in data["profiles"]
-                            if isinstance(p, dict) and isinstance(p.get("values"), dict)]
-                return {"ok": True, "profiles": profiles,
-                        "active": str(data.get("active") or ""), "exists": True}
-        except Exception:
-            pass
+        for candidate in (self.path, self.backup_path):
+            try:
+                with open(candidate, "r", encoding="utf-8") as fp:
+                    data = json.load(fp)
+                if isinstance(data, dict) and isinstance(data.get("profiles"), list):
+                    profiles = [p for p in data["profiles"]
+                                if isinstance(p, dict) and isinstance(p.get("values"), dict)]
+                    return {"ok": True, "profiles": profiles,
+                            "active": str(data.get("active") or ""), "exists": True}
+            except Exception:
+                continue
         return {"ok": True, "profiles": [], "active": "", "exists": False}
 
     def _write(self, profiles, active, only_active=False):

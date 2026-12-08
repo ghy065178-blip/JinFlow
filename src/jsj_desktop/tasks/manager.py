@@ -389,20 +389,45 @@ class TaskManager:
         return dict(t.form)
 
     def effective_config(self, task_id):
-        """合并任务绑定档案与当前 报名信息.json，防止前次精简表单冲掉档案字段。"""
+        """合并任务绑定档案、历史备份兜底与当前 报名信息.json，防止个人资料丢失。"""
         t = self.get(task_id)
         if not t:
             return {}
         merged = {}
-        if t.profile_id:
-            prof = self.profiles.get(t.profile_id)
-            if prof and isinstance(prof.get("values"), dict):
-                for k, v in prof["values"].items():
-                    if v not in (None, "", []):
-                        merged[k] = v
         raw_cfg = t.config_store.read()
+        has_raw_values = any(
+            k != "表单链接" and v not in (None, "", [])
+            for k, v in raw_cfg.items()
+        )
+
+        # 1) 优先取任务绑定档案；若主任务尚未显式绑定且配置为空，则自动回退到当前激活档案
+        prof = self.profiles.get(t.profile_id) if t.profile_id else None
+        if prof is None and not has_raw_values and t.id == "t1":
+            lib = self.profiles.load()
+            active_pid = lib.get("active") or ""
+            if active_pid:
+                prof = self.profiles.get(active_pid)
+        if prof and isinstance(prof.get("values"), dict):
+            for k, v in prof["values"].items():
+                if v not in (None, "", []):
+                    merged[k] = v
+
+        # 2) 若当前 报名信息.json 被意外写成空壳而 backup 仍保有有效信息，自动恢复
+        if not has_raw_values:
+            backup_cfg = t.config_store.read_backup()
+            for k, v in backup_cfg.items():
+                if k == "表单链接":
+                    if not str(raw_cfg.get("表单链接") or "").strip() and v:
+                        merged[k] = v
+                elif v not in (None, "", []):
+                    merged[k] = v
+
+        # 3) 当前 报名信息.json 的非空值优先级最高
         for k, v in raw_cfg.items():
-            if k == "表单链接" or v not in (None, "", []):
+            if k == "表单链接":
+                if str(v or "").strip() or "表单链接" not in merged:
+                    merged[k] = v
+            elif v not in (None, "", []):
                 merged[k] = v
         return merged
 

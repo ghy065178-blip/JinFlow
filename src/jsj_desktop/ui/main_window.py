@@ -129,8 +129,6 @@ class MainWindow(Tk):
         self.mask_var.set(bool(saved.get("mask_logs", False)))
         self.autoscroll_var.set(bool(saved.get("auto_scroll", True)))
         self.update_var.set(bool(saved.get("check_update_on_startup", True)))
-        if self._watcher_enabled:
-            self._start_native_watcher()
         self._sync_watcher_indicators()
         self._sync_dock_status()
         self.protocol("WM_DELETE_WINDOW", self.close)
@@ -141,6 +139,9 @@ class MainWindow(Tk):
             self.bind("<Escape>", self._leave_fullscreen)
         self._poll_after = self.after(80, self._poll)
         self._init_task(replay=True)
+        # 必须在 _init_task 完成加载本地配置与档案之后再启动监听，防止空缓存覆写已保存的个人资料
+        if self._watcher_enabled:
+            self._start_native_watcher()
         if self.update_var.get():
             self._startup_update_after = self.after_idle(self._auto_check_update)
         self._report_update_result()
@@ -1266,12 +1267,14 @@ class MainWindow(Tk):
         self._render_form_info()
         self._render_fields()
         self._load_profiles()
-        if u and u.get("profile_sel"):
-            self._select_profile(u["profile_sel"])
+        preferred_profile = (u.get("profile_sel") if u else "") or t.profile_id
+        if preferred_profile:
+            self._select_profile(preferred_profile)
         if replay:
             self._replay_logs()
         if self.link_var.get().strip() and not self.form.get("ok"):
             self.after(200, lambda: self._load_form(True))
+        self._refresh_task_payloads_snapshot()
         self._render_task_tabs()
         self._render_state()
 
@@ -1640,12 +1643,17 @@ class MainWindow(Tk):
         return values
 
     def _save_config(self, silent=False):
-        r = self.manager.write_config(self.active_task,
-                                      self.link_var.get().strip(),
-                                      self._collect_values())
+        link = self.link_var.get().strip()
+        if self.field_widgets:
+            values = self._collect_values()
+        else:
+            # 表单尚未渲染任何字段控件时，绝不用空字典覆盖已保存的个人报名资料
+            existing = self.manager.effective_config(self.active_task)
+            values = {k: v for k, v in existing.items() if k != CONFIG_LINK_KEY}
+        r = self.manager.write_config(self.active_task, link, values)
         if r["ok"]:
             self.cfg = r["cfg"]
-            self.manager.get(self.active_task).cfg["link"] = self.link_var.get().strip()
+            self.manager.get(self.active_task).cfg["link"] = link
             for item in self.field_widgets.values():
                 self._clear_combobox_selection(item["widget"])
             if not silent:
@@ -2210,7 +2218,7 @@ class MainWindow(Tk):
             return None
 
     def _start_native_watcher(self):
-        self._save_ui()
+        self._refresh_task_payloads_snapshot()
         seq, text = self.native_clipboard.start()
         if text is None:
             text = self._read_clipboard_safe() or ""
