@@ -355,6 +355,10 @@ class NativeClipboardMonitor:
     def has_native_backend(self):
         return self._backend is not None
 
+    @property
+    def is_running(self):
+        return bool(self._enabled)
+
     def current_snapshot(self):
         """返回 (seq, text)；读取冲突暂不可用时 text 为 None。"""
         if self._backend is not None:

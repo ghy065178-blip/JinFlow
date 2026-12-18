@@ -112,13 +112,26 @@ class WatcherDialog(tk.Toplevel):
         core.pack(fill=X, padx=16, pady=(2, 6))
         core.columnconfigure(1, weight=1)
 
-        ttk.Checkbutton(
+        self.enabled_cb = ttk.Checkbutton(
             core,
             text="开启剪贴板极速监听（后台防休眠常驻，忽略开启前旧剪贴板，新复制即刻触发）",
             variable=self.enabled_var,
             style="Card.TCheckbutton",
             command=self._save_and_notify,
-        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+        )
+        self.enabled_cb.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+
+        self.mutex_hint_lbl = ttk.Label(
+            core,
+            text="⚠ 已开启 OneBot v11 协议监听（NapCatQQ / LLOneBot），剪贴板极速监听已自动关闭并禁用；"
+                 "关闭 OneBot 插件后可重新启用。",
+            style="Warnbox.TLabel",
+            wraplength=680,
+            justify=LEFT,
+            padding=(8, 6),
+        )
+        self.mutex_hint_lbl.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        self.mutex_hint_lbl.grid_remove()
 
         ttk.Label(core, text="捕获后动作", style="CardKey.TLabel", width=13).grid(
             row=1, column=0, sticky="w", pady=3)
@@ -297,9 +310,23 @@ class WatcherDialog(tk.Toplevel):
                 return label
         return choices[0][1]
 
+    def sync_mutex_state(self, onebot_enabled):
+        blocked = bool(onebot_enabled)
+        try:
+            if blocked:
+                self.enabled_var.set(False)
+                self.enabled_cb.configure(state="disabled")
+                self.mutex_hint_lbl.grid()
+            else:
+                self.enabled_cb.configure(state="normal")
+                self.mutex_hint_lbl.grid_remove()
+        except tk.TclError:
+            pass
+
     def load_from_settings(self):
         s = self.parent.manager.settings.load()
-        self.enabled_var.set(bool(s.get("watcher_enabled", False)))
+        onebot_on = bool(s.get("onebot_enabled", False))
+        self.enabled_var.set(False if onebot_on else bool(s.get("watcher_enabled", False)))
         self.action_var.set(self._label_for_code(
             ACTION_CHOICES, s.get("watcher_action", "auto_start")))
         self.target_var.set(self._label_for_code(
@@ -313,6 +340,7 @@ class WatcherDialog(tk.Toplevel):
         self.aliases_text.insert("1.0", str(s.get("watcher_custom_aliases") or ""))
         _clear_cb_selection(self.action_cb)
         _clear_cb_selection(self.target_cb)
+        self.sync_mutex_state(onebot_on)
 
     def collect_settings(self):
         return {
@@ -334,9 +362,15 @@ class WatcherDialog(tk.Toplevel):
 
     def _save_and_notify(self):
         data = self.parent.manager.settings.load()
-        data.update(self.collect_settings())
+        collected = self.collect_settings()
+        if bool(data.get("onebot_enabled", False)) and collected.get("watcher_enabled"):
+            collected["watcher_enabled"] = False
+            self.enabled_var.set(False)
+            self.status_var.set("⚠ OneBot 插件开启中，剪贴板监听已互斥禁用")
+        else:
+            self.status_var.set("✓ 设置与冲刺参数已保存")
+        data.update(collected)
         self.parent.manager.settings.save(data)
-        self.status_var.set("✓ 设置与冲刺参数已保存")
         if callable(self.on_change):
             self.on_change(data)
 

@@ -330,7 +330,8 @@ def extract_zip(archive, dest):
                 try:
                     out.symlink_to(target)
                 except (OSError, NotImplementedError):
-                    pass   # Windows 无符号链接权限时按普通文件跳过
+                    # Windows 无符号链接权限时降级为文本文件，保留目标路径并满足存在性校验
+                    out.write_text(target, encoding="utf-8")
                 continue
             with zf.open(info) as src, open(out, "wb") as fp:
                 shutil.copyfileobj(src, fp)

@@ -143,6 +143,7 @@ class WatcherCoordinator:
         smart_match = bool(options.get("smart_match", True))
         custom_aliases = str(options.get("custom_aliases") or "")
         open_browser = bool(options.get("open_browser_on_captcha", True))
+        source_label = str(options.get("source_label") or "极速监听")
         rush_overrides = {}
         for key in ("lead", "interval", "timeout"):
             if options.get(key) not in (None, ""):
@@ -157,6 +158,7 @@ class WatcherCoordinator:
                 res = {
                     "ok": False,
                     "ts": ts,
+                    "source": source_label,
                     "stage": "no_idle_task",
                     "error": ("当前选中任务正在运行中"
                               if target_mode == "active"
@@ -186,10 +188,11 @@ class WatcherCoordinator:
                 for tid in target_ids:
                     self.manager.log(
                         tid, "warn",
-                        f"⚠ [极速监听] 捕获链接 {form_url}，但读取表单失败：{err_msg}")
+                        f"⚠ [{source_label}] 捕获链接 {form_url}，但读取表单失败：{err_msg}")
                 res = {
                     "ok": False,
                     "ts": ts,
+                    "source": source_label,
                     "stage": "fetch_failed",
                     "error": err_msg,
                     "base_url": base_url,
@@ -217,11 +220,12 @@ class WatcherCoordinator:
                 for tid in target_ids:
                     self.manager.log(
                         tid, "error",
-                        f"❌ [极速监听] 表单「{info.get('name', '')}」启用了验证码，"
+                        f"❌ [{source_label}] 表单「{info.get('name', '')}」启用了验证码，"
                         f"纯接口无法提交！")
                 res = {
                     "ok": False,
                     "ts": ts,
+                    "source": source_label,
                     "stage": "captcha",
                     "error": "该表单启用了验证码",
                     "base_url": base_url,
@@ -243,11 +247,12 @@ class WatcherCoordinator:
                 for tid in target_ids:
                     self.manager.log(
                         tid, "info",
-                        f"⚡ [极速监听] 已自动填入并预读表单「{info.get('name', '')}」"
+                        f"⚡ [{source_label}] 已自动填入并预读表单「{info.get('name', '')}」"
                         f"（{fetch_ms:.0f}ms，共 {len(info.get('fields') or [])} 项字段）")
                 res = {
                     "ok": True,
                     "ts": ts,
+                    "source": source_label,
                     "stage": "filled_only",
                     "base_url": base_url,
                     "token": token,
@@ -297,7 +302,7 @@ class WatcherCoordinator:
                     labels = "、".join(f["label"] for f in check["unsupported_fields"])
                     self.manager.log(
                         tid, "error",
-                        f"❌ [极速监听] 表单包含暂不支持自动填写的复杂字段：{labels}")
+                        f"❌ [{source_label}] 表单包含暂不支持自动填写的复杂字段：{labels}")
                     unsupported_tasks.append({
                         "task_id": tid,
                         "task_name": t_obj.name if t_obj else tid,
@@ -310,7 +315,7 @@ class WatcherCoordinator:
                         f["label"] for f in check["missing_fields"])
                     self.manager.log(
                         tid, "warn",
-                        f"⚠ [极速监听] 表单「{info.get('name', '')}」需补充新字段"
+                        f"⚠ [{source_label}] 表单「{info.get('name', '')}」需补充新字段"
                         f"（{missing_labels}），等待极速补填后开抢…")
                     pending_tasks.append({
                         "task_id": tid,
@@ -334,7 +339,7 @@ class WatcherCoordinator:
                     iv_txt = payload.get("interval", "0.05")
                     self.manager.log(
                         tid, "rush",
-                        f"🚀 [极速监听] 预读表单「{info.get('name', '')}」耗时 {fetch_ms:.0f}ms，"
+                        f"🚀 [{source_label}] 预读表单「{info.get('name', '')}」耗时 {fetch_ms:.0f}ms，"
                         f"字段齐全，按间隔 {iv_txt}s 立即启动{mode_label}！")
                     r = self.manager.start(
                         tid, payload, prefetched_form=info, endpoint=task_ep)
@@ -346,6 +351,7 @@ class WatcherCoordinator:
             res = {
                 "ok": True,
                 "ts": ts,
+                "source": source_label,
                 "stage": "dispatched",
                 "dry": dry,
                 "base_url": base_url,
@@ -388,7 +394,7 @@ class WatcherCoordinator:
         return t
 
     def complete_pending_tasks(self, capture_result, per_task_values,
-                               sync_profile=True):
+                               sync_profile=True, rush_overrides=None):
         """接收极速补填弹窗提交的新字段值，写入各任务配置（及档案）并立即并行开抢。"""
         info = capture_result.get("info") or {}
         form_url = str(capture_result.get("form_url") or "")
@@ -403,6 +409,10 @@ class WatcherCoordinator:
             self.manager.supplement_task_fields(
                 tid, form_url, extra, sync_profile=bool(sync_profile))
             payload = dict(item.get("run_payload") or {})
+            if isinstance(rush_overrides, dict):
+                for key in ("lead", "interval", "timeout"):
+                    if rush_overrides.get(key) not in (None, ""):
+                        payload[key] = str(rush_overrides[key])
             payload["link"] = form_url
             eff_cfg = self.manager.effective_config(tid)
             check = inspect_form_readiness(

@@ -3,6 +3,21 @@
 产品版本和发布修订由 `src/jsj_desktop/__init__.py`、包元数据及 `update/latest.json`
 共同记录。发布前运行 `tools/check_update_channel.py --offline` 校验标签和安装包版本。
 
+## 3.0.0（2026-12-18）
+
+### 新增：方案一 OneBot v11 控制插件（NapCatQQ / LLOneBot）与系统常驻体验升级
+- **独立 OneBot v11 控制插件（`src/jsj_desktop/plugins/onebot_v11.py` + `src/jsj_desktop/ui/onebot_dialog.py`）**：
+  - 100% Python 标准库零依赖实现本机双模监听服务器（默认 `127.0.0.1:5710`），同时支持 **HTTP POST 事件上报（`/onebot/v11/http`）** 与 **RFC 6455 反向 WebSocket（`/onebot/v11/ws`）**，支持 HMAC-SHA1 `X-Signature`、Bearer Token 与 `?access_token=` 鉴权；
+  - 全面兼容 NapCatQQ 与 LLOneBot 的 `String`（CQ 码）与 `Array`（消息段）上报格式，自动解析纯文本、CQ 码（`[CQ:json]` / `[CQ:share]`）、QQ 卡片与小程序 JSON 卡片、XML 与合并转发内嵌表单链接，并支持可选短链接 302 展开；
+  - 提供群号白名单、发送者 QQ 白名单、仅群主/管理员触发（白名单放行）、私聊开关、包含/排除关键词过滤、接入指引、接入状态监测与「发送模拟群消息测试」。
+- **与「剪贴板极速监听」严格互斥调度**：
+  - 开启方案一（OneBot v11）时，自动关闭并禁用主界面顶栏「⚡ 极速监听」按钮、「任务」菜单开关与设置弹窗复选框，二者无法同时开启；关闭 OneBot 后恢复按钮可用状态。
+- **双监听通道统一严格遵循「冲刺参数」速度控制**：
+  - 无论是 OneBot v11 协议监听还是剪贴板极速监听，以及补填新字段后续启动与应用重启恢复，均与主界面置顶栏实时同步并严格按所配置的 `提前量 / 间隔 / 时长` 冲刺速度执行；全平台支持预热 TLS 热连接池与 `启动脚本 / 脚本演练 / 停止 / 停止全部`。
+- **跨平台系统常驻设置（Windows & macOS & Linux）**：
+  - 新增 `src/jsj_desktop/data/autostart.py`：在「帮助 → 设置与关于…」中提供**开机自动启动 JinFlow**（Windows `HKCU\...\Run` / macOS `~/Library/LaunchAgents/cn.jinflow.desktop.plist` / Linux XDG autostart）；
+  - 新增**关闭窗口退出时最小化**选项：开启后点击窗口关闭按钮将最小化保留后台监听与运行中任务，从菜单「文件 → 退出」或 macOS `Cmd+Q` 可彻底退出并清理所有后台服务。
+
 ## 2.3.1（2026-12-08）
 
 ### 修复：旧版应用内更新校验和报错与个人资料丢失

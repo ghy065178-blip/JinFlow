@@ -30,7 +30,9 @@ from ..core.constants import (CONFIG_LINK_KEY, CST, MAX_TASKS,
                               format_beijing_time, now_beijing)
 from ..core.mapping import match_config_to_chosen
 from ..core.rules import is_visible
+from ..data import autostart as data_autostart
 from ..data import paths as data_paths
+from ..plugins import OneBotConfig, OneBotPlugin
 from ..tasks.manager import TaskManager
 from ..watcher import (
     ClipboardTracker,
@@ -112,10 +114,27 @@ class MainWindow(Tk):
             fallback_reader=self._read_clipboard_safe,
         )
         self._watcher_settings = dict(saved)
-        self._watcher_enabled = bool(saved.get("watcher_enabled", False))
+        self._onebot_enabled = bool(saved.get("onebot_enabled", False))
+        self._watcher_enabled = (
+            False if self._onebot_enabled
+            else bool(saved.get("watcher_enabled", False))
+        )
+        if self._onebot_enabled and saved.get("watcher_enabled"):
+            saved["watcher_enabled"] = False
+            self._watcher_settings["watcher_enabled"] = False
+            self.manager.settings.save(saved)
+        self._launch_at_startup = bool(saved.get("launch_at_startup", False))
+        self._minimize_on_close = bool(saved.get("minimize_on_close", False))
         self._last_clipboard_poll = 0.0
         self.watcher_window = None
+        self.onebot_window = None
         self.quick_fill_window = None
+        self.onebot_plugin = OneBotPlugin(
+            on_link_captured=self._on_onebot_link_captured,
+            on_event_ignored=self._on_onebot_event_ignored,
+            on_status_change=self._on_onebot_status_change,
+            active_tokens_provider=self.watcher_coordinator.active_tokens,
+        )
 
         self._build_menu()
         self._build_specular_top()
@@ -129,9 +148,16 @@ class MainWindow(Tk):
         self.mask_var.set(bool(saved.get("mask_logs", False)))
         self.autoscroll_var.set(bool(saved.get("auto_scroll", True)))
         self.update_var.set(bool(saved.get("check_update_on_startup", True)))
+        self.autostart_var.set(self._launch_at_startup)
+        self.minimize_close_var.set(self._minimize_on_close)
         self._sync_watcher_indicators()
         self._sync_dock_status()
-        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.protocol("WM_DELETE_WINDOW", self._on_window_close)
+        if sys.platform == "darwin":
+            try:
+                self.createcommand("::tk::mac::Quit", self.close)
+            except tk.TclError:
+                pass
         # 所有支持的桌面系统都合并窗口尺寸事件，避免原生重排与状态重绘互相抢占。
         self.bind("<Configure>", self._on_window_configure, add="+")
         if sys.platform == "win32":
@@ -140,7 +166,9 @@ class MainWindow(Tk):
         self._poll_after = self.after(80, self._poll)
         self._init_task(replay=True)
         # 必须在 _init_task 完成加载本地配置与档案之后再启动监听，防止空缓存覆写已保存的个人资料
-        if self._watcher_enabled:
+        if self._onebot_enabled:
+            self._start_onebot_plugin(announce=False)
+        elif self._watcher_enabled:
             self._start_native_watcher()
         if self.update_var.get():
             self._startup_update_after = self.after_idle(self._auto_check_update)
@@ -241,10 +269,23 @@ class MainWindow(Tk):
         task_menu.add_separator()
         task_menu.add_command(label="剪贴板极速监听设置…", command=self._show_watcher)
         task_menu.add_command(label="开启 / 关闭剪贴板极速监听", command=self._toggle_watcher)
+        self._task_menu = task_menu
+        self._task_menu_watcher_idx = task_menu.index("end")
         task_menu.add_separator()
         task_menu.add_command(label="预览提交数据…", command=self._preview)
         task_menu.add_command(label="停止全部任务", command=self._stop_all)
         menubar.add_cascade(label="任务", menu=task_menu)
+
+        plugin_menu = tk.Menu(menubar, tearoff=0)
+        plugin_menu.add_command(
+            label="OneBot v11 控制插件（NapCatQQ / LLOneBot）…",
+            command=self._show_onebot,
+        )
+        plugin_menu.add_command(
+            label="开启 / 关闭 OneBot v11 协议监听",
+            command=self._toggle_onebot,
+        )
+        menubar.add_cascade(label="插件", menu=plugin_menu)
 
         help_menu = tk.Menu(menubar, tearoff=0)
         help_menu.add_command(label="使用说明", command=self._show_guide)
@@ -312,7 +353,12 @@ class MainWindow(Tk):
         self.watcher_toggle_btn = ttk.Button(
             top, text="⚡ 极速监听：关", style="Sm.TButton",
             cursor="hand2", command=self._toggle_watcher)
-        self.watcher_toggle_btn.pack(side=LEFT, padx=(0, 8))
+        self.watcher_toggle_btn.pack(side=LEFT, padx=(0, 6))
+
+        self.onebot_toggle_btn = ttk.Button(
+            top, text="🤖 OneBot：关", style="Sm.TButton",
+            cursor="hand2", command=self._show_onebot)
+        self.onebot_toggle_btn.pack(side=LEFT, padx=(0, 8))
 
         conn = ttk.Frame(top, style="Pill.TFrame", padding=(10, 5))
         conn.pack(side=LEFT, padx=(0, 8))
@@ -460,6 +506,10 @@ class MainWindow(Tk):
             strip, text="监听设置…", style="Sm.TButton",
             command=self._show_watcher,
         ).pack(side=RIGHT)
+        ttk.Button(
+            strip, text="OneBot插件…", style="Sm.TButton",
+            command=self._show_onebot,
+        ).pack(side=RIGHT, padx=(0, 6))
 
     def _build_main(self):
         main = ttk.Frame(self)
@@ -508,6 +558,7 @@ class MainWindow(Tk):
     def _build_dock(self):
         self.dock = LiquidDock(self, [
             ("⚡", "极速监听", "teal_text", self._show_watcher),
+            ("🤖", "OneBot插件", "purple", self._show_onebot),
             ("◈", "预览提交数据", "teal_text", self._preview),
             ("＋", "新建任务", "green", self._new_task),
             ("✓", "保存信息", "teal_text", lambda: self._save_config(False)),
@@ -521,10 +572,16 @@ class MainWindow(Tk):
         dock = self.__dict__.get("dock")
         if dock is not None:
             mask_on = bool(self.mask_var.get()) if hasattr(self, "mask_var") else False
-            watch_on = bool(getattr(self, "_watcher_enabled", False))
-            dock.set_status("剪贴板监听：%s · 日志脱敏：%s · 本地原子存储保护"
-                            % ("开启" if watch_on else "关闭",
-                               "开启" if mask_on else "关闭"))
+            onebot_on = bool(self.__dict__.get("_onebot_enabled", False))
+            watch_on = bool(self.__dict__.get("_watcher_enabled", False))
+            if onebot_on:
+                listen_txt = "OneBot v11 运行中（剪贴板已互斥禁用）"
+            elif watch_on:
+                listen_txt = "剪贴板监听：开启"
+            else:
+                listen_txt = "剪贴板监听：关闭"
+            dock.set_status("%s · 日志脱敏：%s · 本地原子存储保护"
+                            % (listen_txt, "开启" if mask_on else "关闭"))
 
     def _on_left_width_changed(self, width):
         wrap = max(240, int(width) - 42)
@@ -845,7 +902,7 @@ class MainWindow(Tk):
         """附加设置与关于：不占用主界面，从「帮助」菜单或底部 Dock 打开。"""
         win = tk.Toplevel(self)
         win.title("设置与关于")
-        win.geometry("680x600")
+        win.geometry("680x680")
         win.configure(bg=PALETTE["bg"])
         win.withdraw()
         SpecularBar(win, height=2, bg_key="bg").pack(fill=X, padx=14, pady=(2, 0))
@@ -894,6 +951,16 @@ class MainWindow(Tk):
         ttk.Checkbutton(adv, text="启动时自动检查新版本（需联网访问 GitHub）",
                         variable=self.update_var,
                         command=self._on_update_check_changed,
+                        style="Card.TCheckbutton").pack(anchor="w", pady=(6, 0))
+        self.autostart_var = BooleanVar(value=False)
+        ttk.Checkbutton(adv, text="开机自动启动 JinFlow（支持 Windows / macOS）",
+                        variable=self.autostart_var,
+                        command=self._on_autostart_changed,
+                        style="Card.TCheckbutton").pack(anchor="w", pady=(6, 0))
+        self.minimize_close_var = BooleanVar(value=False)
+        ttk.Checkbutton(adv, text="关闭窗口退出时最小化（后台保留监听与任务，菜单「文件 → 退出」可彻底退出）",
+                        variable=self.minimize_close_var,
+                        command=self._on_minimize_close_changed,
                         style="Card.TCheckbutton").pack(anchor="w", pady=(6, 0))
 
         env = ttk.LabelFrame(parent, text="运行环境", padding=12)
@@ -969,7 +1036,13 @@ class MainWindow(Tk):
                         self._show_update_banner(payload)
                     continue
                 if kind == "watcher_triggered":
-                    self._toast("⚡ 秒级捕获群链接，正在启动抢报：%s" % payload)
+                    if isinstance(payload, dict):
+                        src = payload.get("source") or "极速监听"
+                        f_url = payload.get("url") or ""
+                    else:
+                        src = "极速监听"
+                        f_url = str(payload or "")
+                    self._toast("⚡ [%s] 秒级捕获群链接，正在按冲刺参数启动：%s" % (src, f_url))
                     continue
                 if kind == "watcher_ignored":
                     self._toast(str(payload), "warn")
@@ -977,10 +1050,28 @@ class MainWindow(Tk):
                 if kind == "watcher_result":
                     self._handle_watcher_result(payload)
                     continue
+                if kind == "onebot_status":
+                    ob_win = self.__dict__.get("onebot_window")
+                    if ob_win is not None:
+                        try:
+                            if ob_win.winfo_exists():
+                                ob_plugin = self.__dict__.get("onebot_plugin")
+                                if ob_plugin is not None:
+                                    ob_win.refresh_status(
+                                        ob_plugin.status_snapshot(),
+                                        ob_plugin.recent_events(),
+                                    )
+                        except tk.TclError:
+                            pass
+                    continue
                 self.manager.apply_event(kind, tid, payload)
                 self._handle_event(kind, tid, payload)
         except queue.Empty:
-            delay = 25 if self.__dict__.get("_watcher_enabled", False) else 100
+            busy_listen = (
+                self.__dict__.get("_watcher_enabled", False)
+                or self.__dict__.get("_onebot_enabled", False)
+            )
+            delay = 25 if busy_listen else 100
         now = now_beijing()
         clock = now.strftime("%Y-%m-%d %H:%M:%S")
         left_scroll = self.__dict__.get("left_scroll")
@@ -1208,6 +1299,13 @@ class MainWindow(Tk):
                     w_win.sync_run_buttons()
             except tk.TclError:
                 pass
+        ob_win = getattr(self, "onebot_window", None)
+        if ob_win is not None:
+            try:
+                if ob_win.winfo_exists():
+                    ob_win.sync_run_buttons()
+            except tk.TclError:
+                pass
 
     def _save_ui(self):
         self.task_ui[self.active_task] = {
@@ -1260,9 +1358,10 @@ class MainWindow(Tk):
             self.auto_reply_var.set(t.cfg.get("auto_reply", True))
             self._set_time_mode(str(t.cfg.get("time_mode", "1")))
             self.manual_time_var.set(str(t.cfg.get("manual_time", "")))
-            self.lead_var.set(str(t.cfg.get("lead", "-6")))
-            self.interval_var.set(str(t.cfg.get("interval", "0.05")))
-            self.timeout_var.set(str(t.cfg.get("timeout", "40")))
+            w_cfg = getattr(self, "_watcher_settings", {}) or {}
+            self.lead_var.set(str(t.cfg.get("lead") or w_cfg.get("watcher_lead", "-6")))
+            self.interval_var.set(str(t.cfg.get("interval") or w_cfg.get("watcher_interval", "0.05")))
+            self.timeout_var.set(str(t.cfg.get("timeout") or w_cfg.get("watcher_timeout", "40")))
             self.form = dict(t.form)
         self._render_form_info()
         self._render_fields()
@@ -2063,7 +2162,7 @@ class MainWindow(Tk):
             self._render_state()
         for window_name in ("preview_window", "settings_window",
                             "update_window", "watcher_window",
-                            "quick_fill_window"):
+                            "onebot_window", "quick_fill_window"):
             window = getattr(self, window_name, None)
             try:
                 if window is not None and window.winfo_exists():
@@ -2199,14 +2298,60 @@ class MainWindow(Tk):
         self._task_payloads_snapshot = out
         return out
 
+    def _sync_prewarm_pool(self):
+        if self._watcher_enabled or self._onebot_enabled:
+            self.watcher_coordinator.start_prewarm()
+        else:
+            self.watcher_coordinator.stop_prewarm()
+
     def _sync_watcher_indicators(self):
+        onebot_on = bool(self.__dict__.get("_onebot_enabled", False))
+        watch_on = bool(self.__dict__.get("_watcher_enabled", False)) and not onebot_on
         btn = getattr(self, "watcher_toggle_btn", None)
         if btn is not None:
             try:
-                if self._watcher_enabled:
-                    btn.configure(text="⚡ 极速监听中", style="SmPrimary.TButton")
+                if onebot_on:
+                    btn.configure(
+                        text="⚡ 极速监听：已禁用",
+                        style="Sm.TButton",
+                        state="disabled",
+                    )
+                elif watch_on:
+                    btn.configure(
+                        text="⚡ 极速监听中",
+                        style="SmPrimary.TButton",
+                        state="normal",
+                    )
                 else:
-                    btn.configure(text="⚡ 极速监听：关", style="Sm.TButton")
+                    btn.configure(
+                        text="⚡ 极速监听：关",
+                        style="Sm.TButton",
+                        state="normal",
+                    )
+            except tk.TclError:
+                pass
+        ob_btn = getattr(self, "onebot_toggle_btn", None)
+        if ob_btn is not None:
+            try:
+                if onebot_on:
+                    ob_btn.configure(text="🤖 OneBot监听中", style="SmPrimary.TButton")
+                else:
+                    ob_btn.configure(text="🤖 OneBot：关", style="Sm.TButton")
+            except tk.TclError:
+                pass
+        t_menu = self.__dict__.get("_task_menu")
+        t_idx = self.__dict__.get("_task_menu_watcher_idx")
+        if t_menu is not None and t_idx is not None:
+            try:
+                t_menu.entryconfigure(
+                    t_idx, state="disabled" if onebot_on else "normal")
+            except tk.TclError:
+                pass
+        w_win = getattr(self, "watcher_window", None)
+        if w_win is not None:
+            try:
+                if w_win.winfo_exists():
+                    w_win.sync_mutex_state(onebot_on)
             except tk.TclError:
                 pass
         self._sync_dock_status()
@@ -2218,20 +2363,26 @@ class MainWindow(Tk):
             return None
 
     def _start_native_watcher(self):
+        if self._onebot_enabled:
+            self._watcher_enabled = False
+            self.native_clipboard.pause()
+            self._sync_prewarm_pool()
+            self._sync_watcher_indicators()
+            return
         self._refresh_task_payloads_snapshot()
         seq, text = self.native_clipboard.start()
         if text is None:
             text = self._read_clipboard_safe() or ""
         self.clipboard_tracker.seed(text, seq=seq)
-        self.watcher_coordinator.start_prewarm()
+        self._sync_prewarm_pool()
 
     def _pause_native_watcher(self):
         self.native_clipboard.pause()
-        self.watcher_coordinator.stop_prewarm()
+        self._sync_prewarm_pool()
 
     def _on_native_clipboard_change(self, raw_text, seq):
         """在原生后台监听线程中直接响应（零 GUI 线程依赖，窗口最小化久置仍毫秒级开抢）。"""
-        if not getattr(self, "_watcher_enabled", False):
+        if self._onebot_enabled or not getattr(self, "_watcher_enabled", False):
             return
         w_cfg = dict(getattr(self, "_watcher_settings", {}) or {})
         events = self.clipboard_tracker.poll_event(
@@ -2251,9 +2402,11 @@ class MainWindow(Tk):
                 self.event_queue.put(("watcher_ignored", self.active_task, reason))
                 continue
             self._dispatch_from_any_thread(
-                ev["base_url"], ev["token"], ev["form_url"], notify_ui=True)
+                ev["base_url"], ev["token"], ev["form_url"],
+                notify_ui=True, source_label="极速监听")
 
-    def _dispatch_from_any_thread(self, base_url, token, form_url, notify_ui=True):
+    def _dispatch_from_any_thread(self, base_url, token, form_url,
+                                  notify_ui=True, source_label="极速监听"):
         w_cfg = dict(getattr(self, "_watcher_settings", {}) or {})
         rush_snap = dict(getattr(self, "_rush_snapshot", {}) or {})
         options = {
@@ -2267,16 +2420,26 @@ class MainWindow(Tk):
             "lead": rush_snap.get("lead") or w_cfg.get("watcher_lead", "-6"),
             "interval": rush_snap.get("interval") or w_cfg.get("watcher_interval", "0.05"),
             "timeout": rush_snap.get("timeout") or w_cfg.get("watcher_timeout", "40"),
+            "source_label": source_label,
         }
         payloads = dict(getattr(self, "_task_payloads_snapshot", {}) or {})
         if notify_ui:
-            self.event_queue.put(("watcher_triggered", self.active_task, form_url))
+            self.event_queue.put((
+                "watcher_triggered",
+                self.active_task,
+                {"url": form_url, "source": source_label},
+            ))
         self.watcher_coordinator.dispatch_async(
             base_url, token, form_url,
             options=options, task_payloads=payloads,
         )
 
     def _toggle_watcher(self):
+        if self._onebot_enabled:
+            self._watcher_enabled = False
+            self._sync_watcher_indicators()
+            self._toast("已开启 OneBot v11 协议监听，剪贴板极速监听已互斥禁用；请先关闭 OneBot", "warn")
+            return
         data = self.manager.settings.load()
         new_state = not bool(self._watcher_enabled)
         data["watcher_enabled"] = new_state
@@ -2285,7 +2448,15 @@ class MainWindow(Tk):
 
     def _on_watcher_settings_changed(self, data, announce=False):
         was_enabled = bool(self._watcher_enabled)
-        self._watcher_settings = dict(data or {})
+        data = dict(data or {})
+        if bool(data.get("onebot_enabled", False)) or self._onebot_enabled:
+            if data.get("watcher_enabled"):
+                data["watcher_enabled"] = False
+                self.manager.settings.save(data)
+                if announce:
+                    self._toast("OneBot v11 监听开启中，剪贴板极速监听不可同时启用", "warn")
+            data["watcher_enabled"] = False
+        self._watcher_settings = dict(data)
         self._watcher_enabled = bool(self._watcher_settings.get("watcher_enabled", False))
         if self._watcher_settings.get("watcher_interval"):
             cur_iv = self.interval_var.get().strip()
@@ -2305,11 +2476,189 @@ class MainWindow(Tk):
                     win.sync_run_buttons()
             except tk.TclError:
                 pass
-        if announce:
+        if announce and not self._onebot_enabled:
             if self._watcher_enabled:
                 self._toast("⚡ 已开启后台极速监听（TLS 热连接已就绪，在 QQ 群点复制秒级开抢）", "ok")
             else:
                 self._toast("剪贴板极速监听已关闭", "warn")
+
+    # -------------------- 方案一：OneBot v11 控制插件（NapCatQQ / LLOneBot） --------------------
+    def _start_onebot_plugin(self, announce=True):
+        self._watcher_enabled = False
+        self.native_clipboard.pause()
+        self._refresh_task_payloads_snapshot()
+        cfg = OneBotConfig.from_settings(self._watcher_settings)
+        res = self.onebot_plugin.start(cfg)
+        if not res.get("ok"):
+            self._onebot_enabled = False
+            data = self.manager.settings.load()
+            data["onebot_enabled"] = False
+            self.manager.settings.save(data)
+            self._watcher_settings = dict(data)
+            self._sync_prewarm_pool()
+            self._sync_watcher_indicators()
+            self._toast("OneBot v11 启动失败：%s" % res.get("error", "未知错误"), "err")
+            return False
+        self._sync_prewarm_pool()
+        self._sync_watcher_indicators()
+        if announce:
+            self._toast(
+                "🤖 OneBot v11 已启动（%s），剪贴板极速监听已自动关闭并禁用"
+                % res.get("http_endpoint", ""),
+                "ok",
+            )
+        return True
+
+    def _stop_onebot_plugin(self):
+        self.onebot_plugin.stop()
+        self._sync_prewarm_pool()
+        self._sync_watcher_indicators()
+
+    def _toggle_onebot(self):
+        data = self.manager.settings.load()
+        new_state = not bool(self._onebot_enabled)
+        data["onebot_enabled"] = new_state
+        if new_state:
+            data["watcher_enabled"] = False
+        self.manager.settings.save(data)
+        self._on_onebot_settings_changed(data, announce=True)
+
+    def _on_onebot_settings_changed(self, data, announce=True):
+        was_onebot = bool(self._onebot_enabled)
+        was_watcher = bool(self._watcher_enabled)
+        data = dict(data or {})
+        want_onebot = bool(data.get("onebot_enabled", False))
+        if want_onebot and data.get("watcher_enabled"):
+            data["watcher_enabled"] = False
+            self.manager.settings.save(data)
+        self._watcher_settings = dict(data)
+        if data.get("watcher_interval"):
+            cur_iv = self.interval_var.get().strip()
+            if cur_iv != str(data["watcher_interval"]):
+                self.interval_var.set(str(data["watcher_interval"]))
+        self._persist_rush_params()
+
+        if want_onebot:
+            if was_watcher:
+                self._watcher_enabled = False
+                self.native_clipboard.pause()
+            self._onebot_enabled = True
+            if not was_onebot or not self.onebot_plugin.is_running:
+                self._start_onebot_plugin(announce=announce)
+            else:
+                res = self.onebot_plugin.reconfigure(OneBotConfig.from_settings(data))
+                if not res.get("ok"):
+                    self._toast("OneBot 重载失败：%s" % res.get("error", ""), "err")
+                elif announce:
+                    self._toast("🤖 OneBot v11 配置与冲刺参数已更新（剪贴板监听保持禁用）", "ok")
+        else:
+            self._onebot_enabled = False
+            if was_onebot or self.onebot_plugin.is_running:
+                self._stop_onebot_plugin()
+                if announce:
+                    self._toast("OneBot v11 协议监听已关闭，剪贴板极速监听按钮已恢复可用", "warn")
+
+        w_win = getattr(self, "watcher_window", None)
+        if w_win is not None:
+            try:
+                if w_win.winfo_exists():
+                    w_win.load_from_settings()
+                    w_win.sync_mutex_state(self._onebot_enabled)
+                    w_win.sync_run_buttons()
+            except tk.TclError:
+                pass
+        self._sync_watcher_indicators()
+        ob_win = getattr(self, "onebot_window", None)
+        if ob_win is not None:
+            try:
+                if ob_win.winfo_exists():
+                    ob_win.load_from_settings()
+                    ob_win.refresh_status(
+                        self.onebot_plugin.status_snapshot(),
+                        self.onebot_plugin.recent_events(),
+                    )
+                    ob_win.sync_run_buttons()
+            except tk.TclError:
+                pass
+
+    def _on_onebot_link_captured(self, record):
+        if not self.__dict__.get("_onebot_enabled", False):
+            return
+        src = record.get("source_desc") or "OneBot v11"
+        self.manager.log(
+            self.active_task,
+            "rush",
+            "🤖 [OneBot v11] 收到来自「%s」的表单链接：%s"
+            % (src, record.get("form_url", "")),
+        )
+        self._dispatch_from_any_thread(
+            record["base_url"],
+            record["token"],
+            record["form_url"],
+            notify_ui=True,
+            source_label="OneBot v11",
+        )
+
+    def _on_onebot_event_ignored(self, record):
+        self.manager.log(
+            self.active_task,
+            "info",
+            "[OneBot v11] 忽略事件（%s）%s：%s"
+            % (record.get("source_desc", "-"),
+               record.get("form_url", ""),
+               record.get("reason", "")),
+        )
+        self.event_queue.put(("onebot_status", self.active_task, None))
+
+    def _on_onebot_status_change(self, snapshot):
+        self.event_queue.put(("onebot_status", self.active_task, snapshot))
+
+    def _on_onebot_clear_dedup(self):
+        self.onebot_plugin.clear_dedup()
+        ob_win = getattr(self, "onebot_window", None)
+        if ob_win is not None and ob_win.winfo_exists():
+            ob_win.refresh_status(
+                self.onebot_plugin.status_snapshot(),
+                self.onebot_plugin.recent_events(),
+            )
+        self._toast("已清空 OneBot 防重缓存", "ok")
+
+    def _on_onebot_test_event(self, form_url):
+        res = self.onebot_plugin.inject_test_event(
+            form_url=form_url,
+            via_http=self.onebot_plugin.is_running,
+        )
+        ob_win = getattr(self, "onebot_window", None)
+        if ob_win is not None and ob_win.winfo_exists():
+            ob_win.refresh_status(
+                self.onebot_plugin.status_snapshot(),
+                self.onebot_plugin.recent_events(),
+            )
+        return res
+
+    def _show_onebot(self):
+        try:
+            from .onebot_dialog import OneBotDialog
+            win = getattr(self, "onebot_window", None)
+            if win is not None and win.winfo_exists():
+                win.refresh_status(
+                    self.onebot_plugin.status_snapshot(),
+                    self.onebot_plugin.recent_events(),
+                )
+                win.show()
+            else:
+                self.onebot_window = OneBotDialog(
+                    self,
+                    on_change=self._on_onebot_settings_changed,
+                    on_clear_dedup=self._on_onebot_clear_dedup,
+                    on_test_event=self._on_onebot_test_event,
+                )
+                self.onebot_window.refresh_status(
+                    self.onebot_plugin.status_snapshot(),
+                    self.onebot_plugin.recent_events(),
+                )
+        except Exception as e:
+            self._toast("无法打开 OneBot 控制插件：%s" % e, "err")
 
     def _show_watcher(self):
         try:
@@ -2485,8 +2834,13 @@ class MainWindow(Tk):
 
     def _on_quick_fill_submit(self, capture_result, per_task_values,
                               sync_profile):
+        rush_snap = dict(getattr(self, "_rush_snapshot", {}) or {})
         res = self.watcher_coordinator.complete_pending_tasks(
-            capture_result, per_task_values, sync_profile=sync_profile)
+            capture_result,
+            per_task_values,
+            sync_profile=sync_profile,
+            rush_overrides=rush_snap,
+        )
         if not res.get("ok"):
             return res
         # 刷新当前任务的报名字段回显与档案列表
@@ -2591,6 +2945,52 @@ class MainWindow(Tk):
         messagebox.showinfo("关于", "%s · 桌面版 v%s\n\n%s" %
                             (__app_name__, __version__, self.env_text))
 
+    def _on_autostart_changed(self):
+        want = bool(self.autostart_var.get())
+        res = data_autostart.set_autostart(want)
+        if not res.get("ok"):
+            self.autostart_var.set(not want)
+            self._toast("开机自启设置失败：%s" % (res.get("error") or "权限不足"), "err")
+            return
+        self._launch_at_startup = want
+        s = self.manager.settings.load()
+        s["launch_at_startup"] = want
+        self.manager.settings.save(s)
+        self._toast(
+            "已开启开机自启（%s）" % (res.get("location") or "系统启动项")
+            if want else "已取消开机自启",
+            "ok" if want else "warn",
+        )
+
+    def _on_minimize_close_changed(self):
+        want = bool(self.minimize_close_var.get())
+        self._minimize_on_close = want
+        s = self.manager.settings.load()
+        s["minimize_on_close"] = want
+        self.manager.settings.save(s)
+        self._toast(
+            "关闭窗口时将最小化到任务栏 / 程序坞（从「文件 → 退出」可彻底关闭）"
+            if want else "已恢复点击窗口关闭按钮时直接退出程序",
+            "ok",
+        )
+
+    def _on_window_close(self):
+        dialog = self.__dict__.get("update_window")
+        if dialog is not None and getattr(dialog, "installing", False):
+            dialog.lift()
+            return
+        if self.__dict__.get("_minimize_on_close", False):
+            try:
+                self._save_ui()
+            except Exception:
+                pass
+            try:
+                self.iconify()
+            except tk.TclError:
+                pass
+            return
+        self.close()
+
     def close(self):
         dialog = getattr(self, "update_window", None)
         if dialog is not None and dialog.installing:
@@ -2605,6 +3005,12 @@ class MainWindow(Tk):
 
     def destroy(self):
         self._closed = True
+        ob = self.__dict__.get("onebot_plugin")
+        if ob is not None:
+            try:
+                ob.stop()
+            except Exception:
+                pass
         nc = self.__dict__.get("native_clipboard")
         if nc is not None:
             try:

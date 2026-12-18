@@ -26,6 +26,19 @@ DEFAULTS = {
     "watcher_lead": "-6",             # 冲刺提前量（秒）
     "watcher_interval": "0.05",       # 冲刺提交间隔（秒，控制冲刺速度）
     "watcher_timeout": "40",          # 最长冲刺时长（秒）
+    "onebot_enabled": False,          # OneBot v11 协议监听（开启时互斥禁用剪贴板极速监听）
+    "onebot_host": "127.0.0.1",       # OneBot v11 本地监听地址
+    "onebot_port": 5710,              # OneBot v11 本地监听端口（HTTP POST + 反向 WS）
+    "onebot_secret": "",              # 可选 Access Token / Secret
+    "onebot_groups": "",              # 群号白名单（逗号分隔，空=所有群）
+    "onebot_senders": "",             # 发送者 QQ 白名单（逗号分隔，空=不过滤）
+    "onebot_admin_only": False,       # 仅群主/管理员触发（QQ 白名单仍放行）
+    "onebot_allow_private": False,    # 允许私聊消息触发
+    "onebot_expand_short_url": False, # 尝试展开常见短链接
+    "onebot_include_keywords": "",    # OneBot 必须含关键词
+    "onebot_exclude_keywords": "",    # OneBot 排除关键词
+    "launch_at_startup": False,       # 开机自动启动（Windows / macOS）
+    "minimize_on_close": False,       # 关闭窗口退出时最小化（不直接结束进程）
 }
 
 
